@@ -1,0 +1,1415 @@
+"""
+FPL Assistant - version 4
+
+Reads the official FPL data and your squad, then plans your transfers and chips
+several weeks ahead, picks a captain and line-up, ranks every player, and tests
+itself on past weeks. Uses bookmaker odds for the coming gameweek when published.
+
+Run it again before each deadline. Nothing extra to install.
+It creates these beside itself:
+  fpl_assistant.html   the page that opens in your browser
+  my_team_id.txt       your FPL team ID (delete it to change team)
+  my_notes.txt         your own team news and eye test, read on every run
+  team_news.txt        optional: press conference news, in the same format
+  fpl_cache/           saved past gameweeks, so later runs are quicker
+"""
+
+import csv
+import io
+import json
+import math
+import re
+import subprocess
+import sys
+import unicodedata
+import urllib.error
+import urllib.request
+import webbrowser
+from datetime import datetime, timezone
+from itertools import combinations
+from pathlib import Path
+
+# ------------------------------ SETTINGS ------------------------------
+WEEKS_AHEAD = 6
+FREE_TRANSFERS = None      # Put a number here if the page gets yours wrong
+LATER_WEEK_WEIGHT = 0.9    # Each later week counts a little less than the last
+MIN_GAIN = 2.0             # Points a transfer must add to be worth using
+HIT_CAUTION = 2.0          # Extra points a -4 hit must earn in the later weeks of the plan
+CHIP_SAVE_VALUE = {"wildcard": 14, "freehit": 14, "bboost": 14, "3xc": 9}
+                           # Points a chip must add now to beat saving it for a
+                           # double gameweek later. Ignored if it is about to expire.
+
+# These were chosen by testing on 2024-25, 2025-26 and gameweeks 1-16 of 2026-27.
+RATE_HALF_LIFE = 10        # Gameweeks until a performance counts half as much
+TEAM_HALF_LIFE = 20        # The same for team strength
+MINUTES_HALF_LIVES = (1.2, 3)   # Minutes: the average of a fast and a slower view
+SCEPTICISM_MINUTES = 360   # Pulls small samples towards the average
+PRICE_PRIOR_MINUTES = 700  # How much a player's price counts as evidence
+LAST_SEASON_SHARE = 0.25   # How much last season's minutes count as evidence
+ODDS_WEIGHT = 0.75         # Bookmaker odds against the model, for the next gameweek
+MATCHUP_CAUTION = 20       # Higher = smaller adjustments for weak spots by position
+ACTUAL_GOALS_SHARE = 0.2   # Weight on real goals/assists; the rest is xG/xA
+# ----------------------------------------------------------------------
+
+API = "https://fantasy.premierleague.com/api/"
+HERE = Path(__file__).resolve().parent
+ODDS_FEED = "https://www.football-data.co.uk/fixtures.csv"
+ODDS_NAMES = {"Man United": "Man Utd", "Tottenham": "Spurs", "Nottm Forest": "Nott'm Forest",
+              "Sheffield United": "Sheffield Utd"}
+# Minutes model, fitted on about 45,000 player gameweeks from 2023-24 to 2026-27.
+# "next" is for the coming gameweek and "later" for the ones after it.
+MINUTES_MODEL = {"next": {"full": [-2.3524, 0.1033, -0.1257, -0.2457, 0.1457, -0.0348, 2.5421, 0.6043, 1.4293, 0.043, -0.8975, 0.2985, 0.0237, 0.4004],
+                          "some": [-0.6421, -0.0546, 0.4122, 0.3521, 0.2232, -0.0256, 1.0975, -0.4407, 0.626, -0.4024, -0.4853, -0.0407, 0.1331, -0.2382],
+                          "share": [-0.0041, 0.8057, 0.1828]},
+                 "later": {"full": [-1.7827, 0.123, -0.0439, -0.2772, -0.043, -0.1358, 1.1426, 0.5504, 1.647, 0.129, -0.2895, 0.2457, 0.0372, 0.2748],
+                          "some": [-0.5328, 0.0357, 0.3474, 0.0855, -0.0335, -0.0804, 0.2576, -0.3423, 0.9864, -0.0938, -0.1766, -0.014, 0.1393, -0.2249],
+                          "share": [-0.013, 0.8013, 0.1998]}}
+# Average bonus points by position for (goals, assists), from the same seasons.
+BONUS = {1: [[0.23, 1.17], [2.5, 2.8], [3, 3]], 2: [[0.12, 0.76], [1.17, 1.73], [2.08, 3.0]], 3: [[0.02, 0.55], [1.41, 2.4], [2.79, 2.92]], 4: [[0.0, 0.12], [1.53, 2.26], [2.92, 3.0]]}
+POS = {1: "GKP", 2: "DEF", 3: "MID", 4: "FWD"}
+GOAL = {1: 10, 2: 6, 3: 5, 4: 4}
+CLEAN = {1: 4, 2: 4, 3: 1, 4: 0}
+DEFCON = {2: 10, 3: 12, 4: 12}
+STATS = ["minutes", "goals_scored", "assists", "expected_goals", "expected_assists",
+         "bonus", "saves", "defensive_contribution", "yellow_cards", "red_cards",
+         "total_points"]
+NOTES_HELP = """# Your own knowledge goes here. One line per player, then run the program again.
+# Put a line like [GW17] above notes that should only count for that gameweek.
+# Lines starting with # are ignored, so remove the # to use one.
+#
+# Chance of playing next gameweek (press conference news), from 0 to 100:
+# Saka = 50
+#
+# Your eye test: nudge a player's estimate up or down (up to 30%):
+# Saka +10%
+# Saka -10%
+#
+# Transfers you have already made this week (FPL hides these until the deadline):
+# Out Name > In Name
+"""
+
+
+def num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# ---------------------------- downloading -----------------------------
+
+class NotFound(Exception):
+    pass
+
+
+def download(path):
+    url = API + path
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise NotFound(path)
+        first = e
+    except Exception as e:
+        first = e
+    try:   # Some Mac Python installs lack certificates; curl has its own.
+        r = subprocess.run(["curl", "-sS", "-m", "30", "-A", "Mozilla/5.0",
+                            "-w", "\n%{http_code}", url], capture_output=True, check=True)
+        body, code = r.stdout.decode("utf-8").rsplit("\n", 1)
+        if code == "404":
+            raise NotFound(path)
+        return json.loads(body)
+    except NotFound:
+        raise
+    except Exception:
+        raise RuntimeError("Could not download the FPL data. Check your internet. The FPL site "
+                           "also goes offline for a while around each deadline, so try again "
+                           f"in an hour.\nDetails: {first}")
+
+
+def load_history(events, fixtures):
+    """Every player's numbers for each completed gameweek."""
+    cache = HERE / "fpl_cache"
+    cache.mkdir(exist_ok=True)
+    live = {}
+    for e in events:
+        gw = e["id"]
+        games = [f for f in fixtures if f["event"] == gw]
+        if not games or not all(f["finished"] or f["finished_provisional"] for f in games):
+            continue
+        season = events[0]["deadline_time"][:4]
+        saved = cache / f"{season}_gw{gw}.json"
+        week = None
+        if saved.exists():
+            try:
+                week = json.loads(saved.read_text())
+            except ValueError:
+                pass
+        if week is None:
+            print(f"  gameweek {gw}")
+            raw = download(f"event/{gw}/live/")
+            week = {str(x["id"]): dict({s: num(x["stats"].get(s)) for s in STATS},
+                                       fx=[g["fixture"] for g in x.get("explain", [])])
+                    for x in raw["elements"]}
+            if e.get("data_checked"):
+                saved.write_text(json.dumps(week))
+        live[gw] = {int(k): v for k, v in week.items()}
+    return live
+
+
+# ------------------------------- model --------------------------------
+
+def at_least(k, mean):
+    if mean <= 0:
+        return 0.0
+    return max(0.0, 1 - sum(math.exp(-mean) * mean ** i / math.factorial(i) for i in range(k)))
+
+
+def fetch_text(url):
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        return subprocess.run(["curl", "-sSfL", "-m", "30", url],
+                              capture_output=True, check=True).stdout.decode("utf-8", "replace")
+
+
+EYE = ("touches_opposition_box", "chances_created", "total_shots")
+
+
+def load_eye_stats(events, fixtures, live):
+    """What you would notice watching: box touches, chances created and shots, per gameweek.
+    From the public FPL Core Insights dataset on GitHub (github.com/olbauday)."""
+    year = int(events[0]["deadline_time"][:4])
+    out = {}
+    for gw in sorted(live):
+        saved = HERE / "fpl_cache" / f"{year}_eye_gw{gw}.json"
+        if saved.exists():
+            try:
+                out[gw] = {int(k): v for k, v in json.loads(saved.read_text()).items()}
+                continue
+            except ValueError:
+                pass
+        try:
+            text = fetch_text("https://raw.githubusercontent.com/olbauday/FPL-Core-Insights/main/data/"
+                              f"{year}-{year + 1}/By%20Tournament/Premier%20League/GW{gw}/playermatchstats.csv")
+        except Exception:
+            continue
+        week, matches = {}, set()
+        for x in csv.DictReader(io.StringIO(text)):
+            matches.add(x["match_id"])
+            row = week.setdefault(int(num(x["player_id"])), [0.0] * 4)
+            for i, k in enumerate(("minutes_played",) + EYE):
+                row[i] += num(x.get(k))
+        if not week:
+            continue
+        out[gw] = week
+        if len(matches) >= sum(f["event"] == gw for f in fixtures):
+            saved.write_text(json.dumps(week))
+    if len(out) < len(live):
+        print(f"  (Eye test data is missing for {len(live) - len(out)} gameweeks.)")
+    return out
+
+
+def eye_test(players, eye, live):
+    """Score 0-100 against others in the same position over the last 4 gameweeks, and
+    whether the player's threat is rising. Attacking play only."""
+    gws = sorted(live)
+    recent, before = gws[-4:], gws[:-4]
+    if sum(g in eye for g in recent) < 3:
+        return {}
+
+    def total(pid, group):
+        rows = [eye[g][pid] for g in group if g in eye and pid in eye[g]]
+        return [sum(x[i] for x in rows) for i in range(4)] if rows else [0.0] * 4
+    out = {}
+    for pos in (2, 3, 4):
+        now = {i: total(i, recent) for i, p in players.items() if p["element_type"] == pos}
+        now = {i: t for i, t in now.items() if t[0] >= 180}
+        if len(now) < 10:
+            continue
+        z = dict.fromkeys(now, 0.0)
+        for k, weight in ((1, 0.45), (2, 0.35), (3, 0.2)):
+            rate = {i: t[k] / t[0] for i, t in now.items()}
+            mean = sum(rate.values()) / len(rate)
+            sd = math.sqrt(sum((x - mean) ** 2 for x in rate.values()) / len(rate)) or 1
+            for i in now:
+                z[i] += weight * (rate[i] - mean) / sd
+        for n, i in enumerate(sorted(z, key=z.get), 1):
+            score, old = round(100 * n / len(z)), total(i, before)
+            was = (old[1] + 2 * old[2]) / old[0] if old[0] >= 270 else 0
+            out[i] = (score, score >= 60 and was > 0 and (now[i][1] + 2 * now[i][2]) / now[i][0] > 1.3 * was)
+    return out
+
+
+def goals_from_odds(home, draw, away, over, under):
+    """Expected goals for each side implied by match and over/under 2.5 odds."""
+    t = 1 / home + 1 / draw + 1 / away
+    edge = (1 / home - 1 / away) / t
+    p_over = (1 / over) / (1 / over + 1 / under)
+    lo, hi = 0.5, 7.0
+    for _ in range(40):
+        m = (lo + hi) / 2
+        lo, hi = (m, hi) if at_least(3, m) < p_over else (lo, m)
+    total = lo
+    lo, hi = 0.02, 0.98
+    for _ in range(40):
+        x = (lo + hi) / 2
+        a, b = ([math.exp(-m) * m ** i / math.factorial(i) for i in range(11)]
+                for m in (total * x, total * (1 - x)))
+        got = sum(a[i] * sum(b[:i]) - b[i] * sum(a[:i]) for i in range(11))
+        lo, hi = (x, hi) if got < edge else (lo, x)
+    return total * lo, total * (1 - lo)
+
+
+def load_odds(teams, fixtures, gw):
+    """Bookmaker odds from football-data.co.uk: free, no account. Usually out on Friday
+    afternoon UK time for weekends and Tuesday for midweek. {} if not published yet."""
+    try:
+        text = fetch_text(ODDS_FEED)
+    except Exception:
+        return {}
+    games = {(f["team_h"], f["team_a"]): f["id"] for f in fixtures if f["event"] == gw}
+    ids = {t["name"]: t["id"] for t in teams}
+    for t in teams:                       # "Hull City" is just "Hull" in the odds file
+        first = t["name"].split()[0]
+        if sum(u["name"].split()[0] == first for u in teams) == 1:
+            ids.setdefault(first, t["id"])
+    out = {}
+    for x in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))):
+        if (x.get("Div") or "").strip("\ufeffï»¿") != "E0":
+            continue
+        pair = tuple(ids.get(ODDS_NAMES.get(x[k], x[k])) for k in ("HomeTeam", "AwayTeam"))
+        for maker in ("Avg", "B365", "Max"):
+            o = [num(x.get(maker + k)) for k in ("H", "D", "A", ">2.5", "<2.5")]
+            if pair in games and min(o) > 1:
+                out[games[pair]] = goals_from_odds(*o)
+                break
+    return out
+
+
+def load_last_season(events):
+    """Last season's minutes, goals and assists by player (public FPL archive on GitHub)."""
+    year = int(events[0]["deadline_time"][:4])
+    name = f"{year - 1}-{str(year)[2:]}"
+    saved = HERE / "fpl_cache" / f"last_season_{name}.json"
+    if saved.exists():
+        try:
+            return {int(k): v for k, v in json.loads(saved.read_text()).items()}
+        except ValueError:
+            pass
+    url = ("https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/"
+           f"{name}/players_raw.csv")
+    try:
+        text = fetch_text(url)
+        a = ACTUAL_GOALS_SHARE
+        out = {int(x["code"]): [num(x["minutes"]),
+                                (1 - a) * num(x["expected_goals"]) + a * num(x["goals_scored"]),
+                                (1 - a) * num(x["expected_assists"]) + a * num(x["assists"])]
+               for x in csv.DictReader(io.StringIO(text))}
+        saved.write_text(json.dumps(out))
+        return out
+    except Exception:
+        print("  (Could not get last season's numbers, so carrying on without them.)")
+        return {}
+
+
+class Model:
+    """Learns from gameweeks before `cutoff` only, so it can be tested fairly."""
+
+    def __init__(self, data, fixtures, live, cutoff, last=None, odds=None):
+        self.last = last or {}
+        self.odds = odds or {}
+        self.players = {p["id"]: p for p in data["elements"] if p["element_type"] in POS}
+        self.teams = [t["id"] for t in data["teams"]]
+        self.gws = [g for g in live if g < cutoff]
+        self.live, self.cutoff = live, cutoff
+        self.games = {}
+        for f in fixtures:
+            if f["event"]:
+                self.games.setdefault((f["team_h"], f["event"]), []).append(f)
+                self.games.setdefault((f["team_a"], f["event"]), []).append(f)
+        self.rate_teams(fixtures)
+        self.rate_players()
+        self.rate_matchups()
+
+    def rate_teams(self, fixtures):
+        made = {}
+        for g in self.gws:
+            for pid, s in self.live[g].items():
+                p = self.players.get(pid)
+                if p and len(s["fx"]) == 1:
+                    key = (s["fx"][0], p["team"])
+                    made[key] = made.get(key, 0) + s["expected_goals"]
+        rows = []
+        for f in fixtures:
+            if f["event"] in self.gws and f["team_h_score"] is not None:
+                w = 0.5 ** ((self.cutoff - f["event"]) / TEAM_HALF_LIFE)
+                side = []
+                for t, goals in ((f["team_h"], f["team_h_score"]), (f["team_a"], f["team_a_score"])):
+                    xg = made.get((f["id"], t), 0)
+                    side.append(0.85 * xg + 0.15 * goals if xg > 0 else goals)
+                rows.append((f["team_h"], f["team_a"], side[0], side[1], w))
+        n = sum(r[4] for r in rows)
+        home = sum(r[2] * r[4] for r in rows) + 1.55 * 5
+        away = sum(r[3] * r[4] for r in rows) + 1.3 * 5
+        self.avg = (home + away) / (2 * (n + 5))
+        self.home = math.sqrt(home / away)
+        self.att = {t: 1.0 for t in self.teams}
+        self.dfn = {t: 1.0 for t in self.teams}
+        prior = 3 * self.avg      # like three average matches
+        for _ in range(25):
+            af, ae = {t: prior for t in self.teams}, {t: prior for t in self.teams}
+            df, de = dict(af), dict(ae)
+            for h, a, gh, ga, w in rows:
+                eh, ea = self.avg * self.home * w, self.avg / self.home * w
+                af[h] += gh * w; ae[h] += eh * self.dfn[a]
+                af[a] += ga * w; ae[a] += ea * self.dfn[h]
+                df[a] += gh * w; de[a] += eh * self.att[h]
+                df[h] += ga * w; de[h] += ea * self.att[a]
+            self.att = {t: af[t] / ae[t] for t in self.teams}
+            self.dfn = {t: df[t] / de[t] for t in self.teams}
+
+    def rate_players(self):
+        a = ACTUAL_GOALS_SHARE
+        self.r = {}
+        totals = {pos: [0.0] * 7 for pos in POS}
+        for pid, p in self.players.items():
+            weeks = []
+            for g in self.gws:
+                s = self.live[g].get(pid)
+                n = len(self.games.get((p["team"], g), []))
+                if s and n:
+                    weeks.append((g, s, n))
+            # Someone currently injured: ignore the recent weeks they missed.
+            if p.get("status") != "a" and any(s["minutes"] for _, s, _ in weeks):
+                while weeks and weeks[-1][1]["minutes"] == 0:
+                    weeks.pop()
+            sums = [0.0] * 7      # minutes, goals, assists, bonus, saves, defcon, cards
+            mins = {h: [0.0] * 4 for h in MINUTES_HALF_LIVES}   # share, 60+, played, total
+            for g, s, n in weeks:
+                w = 0.5 ** ((self.cutoff - g) / RATE_HALF_LIFE)
+                vals = (s["minutes"],
+                        (1 - a) * s["expected_goals"] + a * s["goals_scored"],
+                        (1 - a) * s["expected_assists"] + a * s["assists"],
+                        s["bonus"], s["saves"], s["defensive_contribution"],
+                        s["yellow_cards"] + 3 * s["red_cards"])
+                for i, v in enumerate(vals):
+                    sums[i] += w * v
+                each = s["minutes"] / n
+                for h, t in mins.items():
+                    m = 0.5 ** ((self.cutoff - g) / h) * n
+                    for i, v in enumerate((min(1, each / 90), each >= 60, each > 0, 1)):
+                        t[i] += m * v
+            for i, v in enumerate(sums):
+                totals[p["element_type"]][i] += v
+            # +0.15 is a pinch of doubt about anyone's minutes
+            share, full, some = (sum(t[i] / (t[3] + 0.15) for t in mins.values()) / len(mins)
+                                 for i in range(3))
+            basic = (share, full, some)
+            self.r[pid] = dict(sums=sums, share=share, full=full, some=some,
+                               next=basic, later=basic)
+            self.minutes_model(pid, [min(1, s["minutes"] / n / 90) for _, s, n in weeks])
+        for pid, p in self.players.items():
+            t, r = totals[p["element_type"]], self.r[pid]
+            mins = r["sums"][0] + SCEPTICISM_MINUTES
+            typical = [x / t[0] if t[0] else 0 for x in t]
+            r["p90"] = [(r["sums"][i] + SCEPTICISM_MINUTES * typical[i]) / mins * 90
+                        for i in range(1, 7)]
+
+        self.add_price_and_last_season()
+
+    def minutes_model(self, pid, past):
+        """Better odds of playing, from the pattern of recent minutes."""
+        if len(past) < 2 or not sum(past[-6:]):
+            return
+        p, r, h = self.players[pid], self.r[pid], [0] * 5 + past
+
+        def logit(x):
+            x = min(0.98, max(0.02, x))
+            return math.log(x / (1 - x))
+        x = [1, logit(r["full"]), logit(r["some"]), h[-1] >= .66, h[-2] >= .66, h[-3] >= .66,
+             h[-1], sum(h[-5:]) / 5, sum(v >= .66 for v in past) / len(past), h[-1] == 0,
+             h[-1] == 0 and h[-2] == 0, 0 < h[-1] < .66, p["now_cost"] / 10, p["element_type"] == 1]
+        for when, c in MINUTES_MODEL.items():
+            full, some = (1 / (1 + math.exp(-sum(a * b for a, b in zip(x, c[k])))) for k in ("full", "some"))
+            some = max(some, full)
+            a, b, d = c["share"]
+            r[when] = (min(1, max(0, a + b * full + d * some)), full, some)
+        r["share"], r["full"], r["some"] = r["next"]
+
+    def add_price_and_last_season(self):
+        """Goals and assists: lean on price, then last season, when evidence is thin."""
+        for pos in (2, 3, 4):
+            group = [i for i, p in self.players.items()
+                     if p["element_type"] == pos and self.r[i]["sums"][0] > 0]
+            if len(group) < 10:
+                continue
+            cost = {i: p["now_cost"] / 10 for i, p in self.players.items() if p["element_type"] == pos}
+            w = {i: self.r[i]["sums"][0] for i in group}
+            total = sum(w.values())
+            mx = sum(w[i] * cost[i] for i in group) / total
+            for j in (1, 2):
+                rate = {i: self.r[i]["sums"][j] / w[i] * 90 for i in group}
+                my = sum(w[i] * rate[i] for i in group) / total
+                var = sum(w[i] * (cost[i] - mx) ** 2 for i in group)
+                slope = sum(w[i] * (cost[i] - mx) * (rate[i] - my) for i in group) / var if var else 0
+                for i in cost:
+                    guess = max(0.3 * my, my + slope * (cost[i] - mx))
+                    r, k = self.r[i], PRICE_PRIOR_MINUTES
+                    value = (r["sums"][j] * 90 + k * guess) / (r["sums"][0] + k)
+                    old = self.last.get(self.players[i].get("code"))
+                    if old and old[0] > 0:
+                        now = r["sums"][0] + k
+                        then = min(old[0], 3000) * LAST_SEASON_SHARE
+                        value = (value * now + old[j] / old[0] * 90 * then) / (now + then)
+                    r["p90"][j - 1] = value
+
+    def rate_matchups(self):
+        """How much each team gives up to defenders, midfielders and forwards,
+        compared with what those same players would normally produce."""
+        got, usual = {}, {}
+        for g in self.gws:
+            w = 0.5 ** ((self.cutoff - g) / 12)
+            for pid, s in self.live[g].items():
+                p = self.players.get(pid)
+                if not p or len(s["fx"]) != 1 or not s["minutes"]:
+                    continue
+                f = next((f for f in self.games.get((p["team"], g), []) if f["id"] == s["fx"][0]), None)
+                if not f:
+                    continue
+                home = f["team_h"] == p["team"]
+                opp = f["team_a"] if home else f["team_h"]
+                boost = self.dfn[opp] * (self.home if home else 1 / self.home)
+                r, key = self.r[pid]["p90"], (opp, p["element_type"])
+                got[key] = got.get(key, 0) + w * (s["expected_goals"] * 1.5 + s["expected_assists"])
+                usual[key] = usual.get(key, 0) + w * s["minutes"] / 90 * (r[0] * 1.5 + r[1]) * boost
+        k = MATCHUP_CAUTION
+        self.soft = {key: (got[key] + k) / (usual[key] + k) for key in got}
+
+    def score(self, f):
+        """Expected goals for the home and away side, blended with odds if there are any."""
+        h, a = f["team_h"], f["team_a"]
+        mine = (self.avg * self.home * self.att[h] * self.dfn[a],
+                self.avg / self.home * self.att[a] * self.dfn[h])
+        odds = self.odds.get(f["id"])
+        if not odds:
+            return mine
+        return tuple(m ** (1 - ODDS_WEIGHT) * o ** ODDS_WEIGHT for m, o in zip(mine, odds))
+
+    def match_points(self, pid, f):
+        p, r = self.players[pid], self.r[pid]
+        share, full, some = r["next" if f["event"] == self.cutoff else "later"]
+        pos, team = p["element_type"], p["team"]
+        at_home = f["team_h"] == team
+        opp = f["team_a"] if at_home else f["team_h"]
+        scored, conceded = self.score(f) if at_home else self.score(f)[::-1]
+        boost = scored / (self.avg * self.att[team])
+        goals, assists, bonus, saves, defcon, cards = r["p90"]
+        soft = self.soft.get((opp, pos), 1)
+        goals, assists = goals * soft, assists * soft
+        pts = some + full
+        pts += share * (goals * boost * GOAL[pos] + assists * boost * 3 + bonus - cards)
+        pts += full * math.exp(-conceded) * CLEAN[pos]
+        if pos <= 2:
+            pts -= share * sum(at_least(k, conceded) for k in (2, 4, 6))
+        if pos == 1:
+            pts += share * saves * conceded / (self.avg * self.dfn[team]) / 3
+        else:
+            pts += full * 2 * at_least(DEFCON[pos], defcon)
+        return pts, math.exp(-conceded)
+
+    def risk(self, pid, gw, available=1.0):
+        """Chance of 10 or more points, and of 2 or fewer, in a gameweek."""
+        p, r = self.players[pid], self.r[pid]
+        pos, team, total = p["element_type"], p["team"], {0: 1.0}
+
+        def poisson(m, top):
+            out = [math.exp(-m) * m ** k / math.factorial(k) for k in range(top)]
+            return out + [max(0.0, 1 - sum(out))]
+        for f in self.games.get((team, gw), []):
+            share, full, some = r["next" if gw == self.cutoff else "later"]
+            home = f["team_h"] == team
+            opp = f["team_a"] if home else f["team_h"]
+            scored, conceded = self.score(f) if home else self.score(f)[::-1]
+            boost = scored / (self.avg * self.att[team]) * self.soft.get((opp, pos), 1)
+            goals, assists = r["p90"][0] * boost, r["p90"][1] * boost
+            sub = some - full
+            brief = min(0.6, max(0.1, (share - 0.95 * full) / sub)) if sub > 0.01 else 0.3
+            one = {0: 1 - some * available}
+            for chance, mins, long in ((full * available, 0.95, True), (sub * available, brief, False)):
+                extras = [(0, 1.0)]
+                if long:
+                    clean = math.exp(-conceded)
+                    lost = [(-(k // 2), q / (1 - clean)) for k, q in enumerate(poisson(conceded, 6)) if k]
+                    extras = [(CLEAN[pos], clean)] + [(x if pos <= 2 else 0, q * (1 - clean)) for x, q in lost]
+                    if pos == 1:
+                        m = r["p90"][3] * conceded / (self.avg * self.dfn[team])
+                        extras = [(x + k // 3, q * w) for x, q in extras for k, w in enumerate(poisson(m, 9))]
+                    else:
+                        d = at_least(DEFCON[pos], r["p90"][4])
+                        extras = [(x + y, q * w) for x, q in extras for y, w in ((2, d), (0, 1 - d))]
+                for g, pg in enumerate(poisson(goals * mins, 4)):
+                    for a, pa in enumerate(poisson(assists * mins, 3)):
+                        bonus = BONUS[pos][min(g, 2)][min(a, 1)] if long else 0
+                        low = int(bonus)
+                        for x, q in extras:
+                            for b, w in ((low, 1 - bonus + low), (low + 1, bonus - low)):
+                                k = (2 if long else 1) + g * GOAL[pos] + a * 3 + x + b
+                                one[k] = one.get(k, 0) + chance * pg * pa * q * w
+            both = {}
+            for x, q in total.items():
+                for y, w in one.items():
+                    both[x + y] = both.get(x + y, 0) + q * w
+            total = both
+        return sum(q for x, q in total.items() if x >= 10), sum(q for x, q in total.items() if x <= 2)
+
+    def week_points(self, pid, gw):
+        return sum(self.match_points(pid, f)[0]
+                   for f in self.games.get((self.players[pid]["team"], gw), []))
+
+
+def recent_trend(pid, live):
+    """Last 4 gameweeks against the ones before: chances and minutes."""
+    gws = sorted(live)
+    if len(gws) < 8:
+        return ""
+
+    def total(group, *keys):
+        return sum(live[g][pid][k] for g in group if pid in live[g] for k in keys)
+    new, old = gws[-4:], gws[:-4]
+    mn, mo = total(new, "minutes"), total(old, "minutes")
+    notes = []
+    if mn >= 180 and mo >= 270:
+        change = (total(new, "expected_goals", "expected_assists") / mn
+                  - total(old, "expected_goals", "expected_assists") / mo) * 90
+        if abs(change) >= 0.15:
+            notes.append("Chances up" if change > 0 else "Chances down")
+    change = mn / len(new) - mo / len(old)
+    if abs(change) >= 25:
+        notes.append("Minutes up" if change > 0 else "Minutes down")
+    return ", ".join(notes)
+
+
+def backtest(data, fixtures, live, last):
+    """Predict each past gameweek using only what came before it."""
+    gws = sorted(live)
+    score = {k: [0.0, 0.0, 0.0, 0] for k in ("model", "form", "season")}
+    healthy = dict(data, elements=[
+        dict(p, status="a", now_cost=p["now_cost"] - p.get("cost_change_start", 0))
+        for p in data["elements"]])
+    tested = 0
+    for gw in [g for g in gws if g >= 6]:
+        m = Model(healthy, fixtures, live, gw, last)
+        past = [g for g in gws if g < gw]
+        guess = {k: {} for k in score}
+        actual = {}
+        for pid in m.players:
+            hist = [live[g][pid] for g in past if pid in live[g]]
+            if pid not in live[gw] or not hist or not m.games.get((m.players[pid]["team"], gw)):
+                continue
+            if not sum(h["minutes"] for h in hist[-4:]):
+                continue
+            actual[pid] = live[gw][pid]["total_points"]
+            guess["model"][pid] = m.week_points(pid, gw)
+            guess["form"][pid] = sum(h["total_points"] for h in hist[-4:]) / len(hist[-4:])
+            guess["season"][pid] = sum(h["total_points"] for h in hist) / len(hist)
+        if len(actual) < 30:
+            continue
+        tested += 1
+        for k, g in guess.items():
+            order = sorted(g, key=lambda i: -g[i])
+            score[k][0] += actual[order[0]]
+            score[k][1] += sum(actual[i] for i in order[:20]) / 20
+            score[k][2] += rank_match(g, actual)
+    if not tested:
+        return None
+    names = {"model": "This model", "form": "Last 4 weeks' points", "season": "Season average"}
+    return dict(weeks=tested, rows=[
+        dict(name=names[k], captain=v[0] / tested, top=v[1] / tested, match=v[2] / tested)
+        for k, v in score.items()])
+
+
+def rank_match(a, b):
+    def ranks(d):
+        order, out, i = sorted(d, key=d.get), {}, 0
+        while i < len(order):
+            j = i
+            while j < len(order) and d[order[j]] == d[order[i]]:
+                j += 1
+            for k in range(i, j):
+                out[order[k]] = (i + j - 1) / 2
+            i = j
+        return out
+    ra, rb = ranks(a), ranks(b)
+    mid = (len(ra) - 1) / 2
+    cov = sum((ra[i] - mid) * (rb[i] - mid) for i in ra)
+    va = sum((x - mid) ** 2 for x in ra.values())
+    vb = sum((x - mid) ** 2 for x in rb.values())
+    return cov / math.sqrt(va * vb) if va and vb else 0
+
+
+# --------------------------- availability -----------------------------
+
+def return_date(news, today):
+    m = re.search(r"(?:back|until)\s+(\d{1,2})\s+([A-Z][a-z]{2})", news or "")
+    if not m:
+        return None
+    try:
+        d = datetime.strptime(f"{m[1]} {m[2]} {today.year}", "%d %b %Y").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    if (today - d).days > 180:
+        d = d.replace(year=d.year + 1)
+    return d
+
+
+def chances(p, deadlines, today):
+    """Chance of being available in each coming gameweek."""
+    first = p.get("chance_of_playing_next_round")
+    if first is None:
+        first = 100 if p.get("status") == "a" else 0
+    first /= 100
+    back = return_date(p.get("news"), today)
+    out = [first]
+    for i, d in enumerate(deadlines[1:], 1):
+        if first == 1:
+            out.append(1.0)
+        elif back:
+            out.append(0.8 if d >= back else first)
+        else:
+            out.append(min(1.0, first + (0.25 if first else 0.12) * i))
+    return out
+
+
+# ------------------------------ my notes ------------------------------
+
+def plain(s):
+    s = s.replace("ø", "o").replace("Ø", "O").replace("ł", "l").replace("đ", "d")
+    s = unicodedata.normalize("NFKD", s)
+    return "".join(c for c in s if not unicodedata.combining(c)).lower().strip()
+
+
+def find_player(name, players):
+    want = plain(name)
+    hits = [p for p in players.values()
+            if want in (plain(p["web_name"]), plain(p["first_name"] + " " + p["second_name"]))]
+    if not hits:
+        hits = [p for p in players.values() if want and want == plain(p["second_name"])]
+    return max(hits, key=lambda p: num(p["selected_by_percent"]))["id"] if hits else None
+
+
+def read_notes(players, gw, typed=None):
+    """Notes from the files, or (on the website) team_news.txt plus what the visitor typed."""
+    path = HERE / "my_notes.txt"
+    if typed is None and not path.exists():
+        path.write_text(NOTES_HELP, encoding="utf-8")
+    chance, nudge, moves, problems = {}, {}, [], []
+    lines = []
+    for file in (HERE / "team_news.txt", path):      # yours comes last, so it wins
+        if file == path and typed is not None:
+            lines += ["[ALL]"] + typed.splitlines()
+        elif file.exists():
+            lines += ["[ALL]"] + file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    active = True
+    for line in lines:
+        line = line.split("#")[0].strip()
+        head = re.fullmatch(r"\[\s*(?:GW\s*(\d+)|ALL)\s*\]", line, re.I)
+        if head:
+            active = head[1] is None or int(head[1]) == gw
+            continue
+        if not active:
+            continue
+        if not line:
+            continue
+        ok = False
+        if ">" in line:
+            a, b = (find_player(x, players) for x in line.split(">", 1))
+            if a and b:
+                moves.append((a, b)); ok = True
+        elif (m := re.fullmatch(r"(.+?)\s*=\s*(\d{1,3})\s*%?", line)):
+            pid = find_player(m[1], players)
+            if pid:
+                chance[pid] = min(100, int(m[2])) / 100; ok = True
+        elif (m := re.fullmatch(r"(.+?)\s*([+-])\s*(\d{1,2})\s*%?", line)):
+            pid = find_player(m[1], players)
+            if pid:
+                nudge[pid] = 1 + min(30, int(m[3])) / 100 * (1 if m[2] == "+" else -1); ok = True
+        if not ok:
+            problems.append(line)
+    return chance, nudge, moves, problems
+
+
+# ------------------------------ my squad ------------------------------
+
+def team_id():
+    path = HERE / "my_team_id.txt"
+    if path.exists() and path.read_text().strip().isdigit():
+        return int(path.read_text())
+    print("\nTo advise on your own squad I need your FPL team ID. On the FPL website, open the\n"
+          "Points page. The address looks like .../entry/1234567/event/... and the number\n"
+          "after 'entry' is your ID. You can paste the number or the whole address.")
+    try:
+        text = input("Team ID (or just press Return to skip): ").strip()
+    except EOFError:
+        return None
+    m = re.search(r"entry/(\d+)", text) or re.fullmatch(r"(\d+)", text)
+    if not m:
+        return None
+    return int(m[1])
+
+
+def load_squad(tid, data, moves):
+    players = {p["id"]: p for p in data["elements"]}
+    entry = download(f"entry/{tid}/")
+    history = download(f"entry/{tid}/history/")
+    transfers = download(f"entry/{tid}/transfers/")
+    last = max((h["event"] for h in history["current"]), default=None)
+    if last is None:
+        raise RuntimeError("That team has not played a gameweek yet.")
+    used = {c["event"]: c["name"] for c in history["chips"]}
+    source = last
+    while used.get(source) == "freehit" and source > 1:   # free hit squads vanish
+        source -= 1
+    picks = download(f"entry/{tid}/event/{source}/picks/")
+    squad = [x["element"] for x in picks["picks"]]
+    bank = next(h["bank"] for h in history["current"] if h["event"] == source)
+
+    ft = 1
+    for i, h in enumerate(sorted(history["current"], key=lambda h: h["event"])):
+        if i == 0 or used.get(h["event"]) in ("wildcard", "freehit"):
+            continue
+        ft = min(5, max(0, ft - h["event_transfers"]) + 1)
+    paid = {}
+    for t in sorted(transfers, key=lambda t: t["time"]):
+        if used.get(t["event"]) != "freehit":
+            paid[t["element_in"]] = t["element_in_cost"]
+    warnings = []
+
+    def sell(pid):
+        p = players[pid]
+        cost = paid.get(pid, p["now_cost"] - p.get("cost_change_start", 0))
+        gain = p["now_cost"] - cost
+        return cost + gain // 2 if gain > 0 else p["now_cost"]
+    selling = {i: sell(i) for i in squad}
+    for a, b in moves:
+        if a in squad and b not in squad and players[a]["element_type"] == players[b]["element_type"]:
+            squad[squad.index(a)] = b
+            bank += selling.pop(a) - players[b]["now_cost"]
+            selling[b] = players[b]["now_cost"]
+            ft = max(0, ft - 1)
+        else:
+            warnings.append(f"{players[a]['web_name']} > {players[b]['web_name']}")
+    if FREE_TRANSFERS is not None:
+        ft = FREE_TRANSFERS
+    return dict(name=entry["name"], ids=squad, bank=bank, selling=selling, ft=ft,
+                used=used, warnings=warnings)
+
+
+FORMATIONS = [(d, m, 10 - d - m) for d in range(3, 6) for m in range(2, 6) if 1 <= 10 - d - m <= 3]
+
+
+def best_team(ids, pts, pos):
+    """Best starting 11, bench and captain for one gameweek."""
+    by = {k: sorted((i for i in ids if pos[i] == k), key=lambda i: -pts[i]) for k in POS}
+    best, pick = -1e9, None
+    for d, m, f in FORMATIONS:
+        if len(by[2]) < d or len(by[3]) < m or len(by[4]) < f or not by[1]:
+            continue
+        xi = by[1][:1] + by[2][:d] + by[3][:m] + by[4][:f]
+        s = sum(pts[i] for i in xi)
+        if s > best:
+            best, pick = s, xi
+    order = sorted(pick, key=lambda i: -pts[i])
+    inside = set(pick)
+    bench = ([i for i in ids if i not in inside and pos[i] == 1]
+             + sorted((i for i in ids if i not in inside and pos[i] != 1), key=lambda i: -pts[i]))
+    return best, pick, order[:2], bench
+
+
+def squad_value(ids, weekly, pos):
+    total = 0
+    for i, pts in enumerate(weekly):
+        s, xi, cap, bench = best_team(ids, pts, pos)
+        total += LATER_WEEK_WEIGHT ** i * (s + pts[cap[0]] + 0.1 * sum(pts[b] for b in bench))
+    return total
+
+
+def suggest_transfers(sq, players, weekly, pos):
+    ids, bank, selling, ft = sq["ids"], sq["bank"], sq["selling"], sq["ft"]
+    total = {i: sum(LATER_WEEK_WEIGHT ** k * w[i] for k, w in enumerate(weekly)) for i in weekly[0]}
+    owned = set(ids)
+    clubs = {}
+    for i in ids:
+        clubs[players[i]["team"]] = clubs.get(players[i]["team"], 0) + 1
+    base = squad_value(ids, weekly, pos)
+    pools = {k: sorted((i for i in total if pos[i] == k and i not in owned and total[i] > 0),
+                       key=lambda i: -total[i]) for k in POS}
+
+    def legal(outs, ins):
+        c = dict(clubs)
+        for o in outs:
+            c[players[o]["team"]] -= 1
+        for n in ins:
+            c[players[n]["team"]] = c.get(players[n]["team"], 0) + 1
+        return (all(c[players[n]["team"]] <= 3 for n in ins)
+                and bank + sum(selling[o] for o in outs) >= sum(players[n]["now_cost"] for n in ins))
+
+    def value(outs, ins):
+        return squad_value([i for i in ids if i not in outs] + list(ins), weekly, pos) - base
+
+    singles, options = [], []
+    for o in ids:
+        pool = pools[pos[o]]
+        afford = [n for n in pool if legal([o], [n])][:12]
+        cheaper = [n for n in pool if players[n]["now_cost"] <= selling[o] - 5][:4]
+        for n in dict.fromkeys(pool[:6] + afford + cheaper):
+            singles.append((o, n))
+            if n in afford:
+                options.append(dict(outs=[o], ins=[n], gain=value([o], [n]), hit=0 if ft >= 1 else 4))
+    options.sort(key=lambda x: x["gain"] - x["hit"], reverse=True)
+    rough = sorted(((total[n] - total[o], o, n) for o, n in singles), reverse=True)
+    pairs = []
+    for (ga, o1, n1), (gb, o2, n2) in combinations(rough, 2):
+        if o1 != o2 and n1 != n2 and ga + gb > 0 and legal([o1, o2], [n1, n2]):
+            pairs.append((ga + gb, o1, n1, o2, n2))
+    pairs.sort(reverse=True)
+    doubles = [dict(outs=[a, c], ins=[b, d], gain=value([a, c], [b, d]), hit=4 * max(0, 2 - ft))
+               for _, a, b, c, d in pairs[:600]]
+    doubles.sort(key=lambda x: x["gain"] - x["hit"], reverse=True)
+
+    def net(x):
+        return x["gain"] - x["hit"]
+    need = 0.5 if ft >= 5 else MIN_GAIN
+    choice = None
+    if options and net(options[0]) >= need:
+        choice = options[0]
+    if doubles:
+        start = net(choice) if choice else 0
+        if net(doubles[0]) - start >= need * (1 if choice else 2):
+            choice = doubles[0]
+    shown, seen = [], set()
+    for x in options:                       # one line per incoming player
+        if x["ins"][0] not in seen:
+            seen.add(x["ins"][0]); shown.append(x)
+        if len(shown) == 4:
+            break
+    return choice, shown, doubles[:2]
+
+
+def improve_squad(ids, money, weekly, players, pos, start=0, rounds=25):
+    """Rebuild a whole squad (Wildcard or Free Hit) by repeated best swaps.
+    `money` is the bank plus what the current squad sells for."""
+    weeks = weekly[start:]
+    total = {i: sum(LATER_WEEK_WEIGHT ** k * w[i] for k, w in enumerate(weeks)) for i in weekly[0]}
+    pools = {}
+    for k in POS:
+        group = [i for i in total if pos[i] == k and total[i] > 0]
+        best = sorted(group, key=lambda i: -total[i])[:14]
+        value = sorted(group, key=lambda i: -total[i] / players[i]["now_cost"])[:8]
+        cheap = sorted(group, key=lambda i: (players[i]["now_cost"], -total[i]))[:4]
+        pools[k] = list(dict.fromkeys(best + value + cheap))
+    cost = lambda x: sum(players[i]["now_cost"] for i in x)
+
+    def fits(x):
+        clubs = {}
+        for i in x:
+            clubs[players[i]["team"]] = clubs.get(players[i]["team"], 0) + 1
+        return len(x) == 15 and max(clubs.values()) <= 3 and cost(x) <= money
+
+    def climb(ids):
+        ids = list(ids)
+        now = squad_value(ids, weeks, pos)
+        for _ in range(rounds):
+            swaps = [(total[n] - total[o], o, n) for o in ids for n in pools[pos[o]] if n not in ids]
+            swaps.sort(reverse=True)
+            tries = [((o,), (n,)) for _, o, n in swaps[:90]]
+            down = sorted(swaps, key=lambda x: (x[0] / max(1, players[x[1]]["now_cost"]
+                                                           - players[x[2]]["now_cost"]))
+                          if players[x[1]]["now_cost"] > players[x[2]]["now_cost"] else -1e9, reverse=True)[:14]
+            tries += [((a, c), (b, d)) for _, a, b in swaps[:40] for _, c, d in down if a != c and b != d]
+            best, pick = now + 1e-6, None
+            for outs, ins in tries:
+                new = [i for i in ids if i not in outs] + list(ins)
+                if fits(new):
+                    v = squad_value(new, weeks, pos)
+                    if v > best:
+                        best, pick = v, new
+            if not pick:
+                break
+            now, ids = best, pick
+        return now, ids
+    starts = [list(ids)] if fits(ids) else []
+    for greed in (0.0, 0.12, 0.2):       # from scratch: points minus a charge for price
+        squad, need = [], {1: 2, 2: 5, 3: 5, 4: 3}
+        order = sorted((i for k in pools for i in pools[k]),
+                       key=lambda i: -(total[i] - greed * len(weeks) * (players[i]["now_cost"] - 40) / 10 * 3))
+        floor = {k: min(players[i]["now_cost"] for i in pools[k]) for k in POS}
+        for i in order:
+            k = pos[i]
+            rest = sum(need[j] * floor[j] for j in POS) - floor[k]
+            if (need[k] and sum(players[x]["team"] == players[i]["team"] for x in squad) < 3
+                    and cost(squad) + players[i]["now_cost"] + rest <= money):
+                squad.append(i)
+                need[k] -= 1
+        if len(squad) == 15 and fits(squad):
+            starts.append(squad)
+    if not starts:
+        return squad_value(ids, weeks, pos), list(ids)
+    return max(climb(x) for x in starts)
+
+
+def plan_ahead(sq, players, weekly, weeks, pos, chips, move=((), ()), width=14):
+    """Search over the coming gameweeks for the best sequence of transfers and chips.
+    This week's transfer is fixed to `move`, from suggest_transfers: in replays of past
+    seasons that beat letting the planner choose it. A Wildcard or Free Hit can replace it."""
+    n = len(weekly)
+    later = [{i: sum(LATER_WEEK_WEIGHT ** (k - w) * weekly[k][i] for k in range(w, n)) for i in weekly[0]}
+             for w in range(n)]
+    worth = sq["bank"] + sum(sq["selling"][i] for i in sq["ids"])
+    open_ = [[j for j, c in enumerate(chips) if c["start_event"] <= gw <= c["stop_event"]] for gw in weeks]
+    keep = [0 if c["stop_event"] <= weeks[-1] else CHIP_SAVE_VALUE.get(c["name"], 10) for c in chips]
+    fresh, onceoff = {}, {}
+    for w in range(n):
+        for j in open_[w]:
+            if chips[j]["name"] == "wildcard" and w not in fresh:
+                fresh[w] = improve_squad(sq["ids"], worth, weekly, players, pos, w)[1]
+            if chips[j]["name"] == "freehit" and w not in onceoff:
+                onceoff[w] = improve_squad(sq["ids"], worth, weekly[:w + 1], players, pos, w)[1]
+    memo = {}
+
+    def week_score(ids, w):
+        key = (ids, w)
+        if key not in memo:
+            s, xi, cap, bench = best_team(ids, weekly[w], pos)
+            extra = sum(weekly[w][b] for b in bench)
+            memo[key] = (s + weekly[w][cap[0]] + 0.1 * extra, 0.9 * extra, weekly[w][cap[0]])
+        return memo[key]
+
+    def ahead(ids, w):
+        return sum(LATER_WEEK_WEIGHT ** k * week_score(ids, k)[0] for k in range(w, n))
+
+    def moves(state, w):
+        ids, bank, sell, ft = state["ids"], state["bank"], state["sell"], state["ft"]
+        clubs, own = {}, set(ids)
+        for i in ids:
+            clubs[players[i]["team"]] = clubs.get(players[i]["team"], 0) + 1
+        rough, up = later[w], []
+        for o in ids:
+            have = [i for i in pools[pos[o]] if i not in own]
+            fit = [i for i in have if players[i]["now_cost"] <= bank + sell[o]][:6]
+            save = [i for i in have if players[i]["now_cost"] <= sell[o] - 5][:3]
+            up += [(rough[i] - rough[o], o, i) for i in dict.fromkeys(have[:5] + fit + save)]
+        up.sort(reverse=True)
+
+        def ok(outs, ins):
+            c = dict(clubs)
+            for o in outs:
+                c[players[o]["team"]] -= 1
+            for i in ins:
+                c[players[i]["team"]] = c.get(players[i]["team"], 0) + 1
+            return (all(c[players[i]["team"]] <= 3 for i in ins)
+                    and bank + sum(sell[o] for o in outs) >= sum(players[i]["now_cost"] for i in ins))
+        one = [((o,), (i,)) for g, o, i in up if ok((o,), (i,))][:14]
+        two = []
+        for (g1, a, b), (g2, c, d) in combinations(up[:70], 2):
+            if a != c and b != d and g1 + g2 > 1 and ok((a, c), (b, d)):
+                two.append((g1 + g2, (a, c), (b, d)))
+        two.sort(reverse=True)
+        return [((), ())] + one + [(x, y) for _, x, y in two[:22]]
+    pools = {k: sorted((i for i in weekly[0] if pos[i] == k and later[0][i] > 0),
+                       key=lambda i: -later[0][i])[:45] for k in POS}
+    first = dict(ids=tuple(sorted(sq["ids"])), bank=sq["bank"], sell=dict(sq["selling"]), ft=sq["ft"],
+                 left=frozenset(range(len(chips))), got=0.0, steps=[])
+    beam = [first]
+    for w in range(n):
+        grown = {}
+        weight = LATER_WEEK_WEIGHT ** w
+        for st in beam:
+            for outs, ins in (moves(st, w) if w else dict.fromkeys([((), ()), move])):
+                paid = max(0, len(outs) - st["ft"])
+                if paid > 1:
+                    continue
+                ids = tuple(sorted([i for i in st["ids"] if i not in outs] + list(ins)))
+                sell = {i: st["sell"].get(i, players[i]["now_cost"]) for i in ids}
+                bank = st["bank"] + sum(st["sell"][o] for o in outs) - sum(players[i]["now_cost"] for i in ins)
+                base, bench, cap = week_score(ids, w)
+                options = [(None, base)]
+                for j in st["left"]:
+                    if j in open_[w]:
+                        name = chips[j]["name"]
+                        if name == "bboost":
+                            options.append((j, base + bench))
+                        elif name == "3xc":
+                            options.append((j, base + cap))
+                        elif name == "freehit" and not outs:
+                            options.append((j, week_score(tuple(sorted(onceoff[w])), w)[0]))
+                        elif name == "wildcard" and not outs:
+                            options.append((j, None))
+                if not w and (outs, ins) != move:
+                    options = [x for x in options if x[0] is not None
+                               and chips[x[0]]["name"] in ("wildcard", "freehit")]
+                for j, score in options:
+                    name = chips[j]["name"] if j is not None else None
+                    i2, b2, s2 = ids, bank, sell
+                    if name == "wildcard":
+                        i2 = tuple(sorted(fresh[w]))
+                        money = bank + sum(sell.values())
+                        spent = sum(sell[i] if i in sell else players[i]["now_cost"] for i in i2)
+                        if spent > money:
+                            continue
+                        b2 = money - spent
+                        s2 = {i: sell.get(i, players[i]["now_cost"]) for i in i2}
+                        score = week_score(i2, w)[0]
+                    ft = st["ft"] if name in ("wildcard", "freehit") else min(5, max(0, st["ft"] - len(outs)) + 1)
+                    got = st["got"] + weight * (score - paid * (4 + HIT_CAUTION))
+                    left = st["left"] - {j}
+                    guess = (got + ahead(i2, w + 1) + MIN_GAIN * 0.9 * ft
+                             + sum(keep[k] for k in left))
+                    step = dict(gw=weeks[w], outs=list(outs), ins=list(ins), hit=4 * paid, chip=name,
+                                ids=onceoff[w] if name == "freehit" else list(i2), ft=st["ft"], bank=b2,
+                                pts=score - 4 * paid)
+                    if name == "wildcard":
+                        step["outs"] = [i for i in st["ids"] if i not in i2]
+                        step["ins"] = [i for i in i2 if i not in st["ids"]]
+                    key = (i2, ft, left)
+                    if key not in grown or guess > grown[key]["guess"]:
+                        grown[key] = dict(ids=i2, bank=b2, sell=s2, ft=ft, left=left, got=got, guess=guess,
+                                          steps=st["steps"] + [step])
+        ranked = sorted(grown.values(), key=lambda x: -x["guess"])
+        beam, seen = [], {}
+        for x in ranked:       # keep some variety in the first move
+            tag = str((x["steps"][0]["outs"], x["steps"][0]["ins"], x["steps"][0]["chip"]))
+            if seen.get(tag, 0) < 5:
+                seen[tag] = seen.get(tag, 0) + 1
+                beam.append(x)
+            if len(beam) == width:
+                break
+    plan = beam[0]
+    still = sum(week_score(first["ids"], w)[0] for w in range(n))
+    return dict(steps=plan["steps"], total=sum(x["pts"] for x in plan["steps"]), still=still,
+                left=plan["left"])
+
+
+CHIP_NAMES = {"wildcard": "Wildcard", "freehit": "Free Hit", "bboost": "Bench Boost",
+              "3xc": "Triple Captain", "manager": "Assistant Manager"}
+
+
+def open_chips(sq, data, gw):
+    """Chips not used yet whose window has not closed."""
+    return [c for c in data.get("chips", [])
+            if c["stop_event"] >= gw and c["name"] in CHIP_SAVE_VALUE
+            and not any(n == c["name"] and c["start_event"] <= g <= c["stop_event"]
+                        for g, n in sq["used"].items())]
+
+
+def chip_advice(sq, data, weeks, weekly, pos, names, games_count):
+    out = []
+    for c in data.get("chips", []):
+        if c["stop_event"] < weeks[0]:
+            continue
+        if any(n == c["name"] and c["start_event"] <= g <= c["stop_event"]
+               for g, n in sq["used"].items()):
+            continue
+        open_ = [i for i, w in enumerate(weeks) if c["start_event"] <= w <= c["stop_event"]]
+        if not open_ or c["start_event"] > weeks[0]:
+            continue
+        left = c["stop_event"] - weeks[0] + 1
+        text = ""
+        if c["name"] in ("bboost", "3xc"):
+            vals = []
+            for i in open_:
+                _, xi, cap, bench = best_team(sq["ids"], weekly[i], pos)
+                gain = sum(weekly[i][b] for b in bench) if c["name"] == "bboost" else weekly[i][cap[0]]
+                vals.append((gain, i, cap[0]))
+            gain, i, who = max(vals)
+            text = f"Best in gameweek {weeks[i]}: about {gain:.1f} extra points"
+            text += f" on {names[who]}." if c["name"] == "3xc" else " from your current bench."
+            if left > len(weeks):
+                text += " Double gameweeks that are not scheduled yet could beat this."
+        elif c["name"] == "freehit":
+            blanks = [(sum(1 for x in sq["ids"] if games_count(x, weeks[i]) == 0), i) for i in open_]
+            n, i = max(blanks)
+            text = (f"{n} of your players have no match in gameweek {weeks[i]}, so look there."
+                    if n >= 4 else "No big blank week for your squad yet.")
+        elif c["name"] == "wildcard":
+            text = "Worth it if you want four or more changes. Compare your squad with the rankings."
+        out.append(dict(name=CHIP_NAMES.get(c["name"], c["name"]), text=text,
+                        expires=c["stop_event"], left=left))
+    return sorted(out, key=lambda x: x["left"])
+
+
+# -------------------------------- run ---------------------------------
+
+def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None):
+    today = datetime.now(timezone.utc)
+    teams = {t["id"]: t["short_name"] for t in data["teams"]}
+    upcoming = [e for e in data["events"] if not e["finished"] and not e["is_current"]][:WEEKS_AHEAD]
+    if not upcoming:
+        raise RuntimeError("There are no gameweeks left this season.")
+    if not live:
+        raise RuntimeError("No gameweek has finished yet, so there is nothing to learn from.")
+    weeks = [e["id"] for e in upcoming]
+    deadlines = [datetime.fromisoformat(e["deadline_time"].replace("Z", "+00:00")) for e in upcoming]
+    if odds is None:
+        odds = load_odds(data["teams"], fixtures, weeks[0])
+    model = Model(data, fixtures, live, weeks[0], last, odds)
+    P = model.players
+    chance, nudge, moves, problems = read_notes(P, weeks[0], typed)
+
+    weekly, weekly_ok = [{} for _ in weeks], {}
+    for pid, p in P.items():
+        ok = chances(p, deadlines, today)
+        if pid in chance:
+            ok = [chance[pid]] + [max(x, chance[pid]) for x in ok[1:]]
+        if p.get("status") == "u":
+            ok = [0] * len(weeks)
+        weekly_ok[pid] = ok[0]
+        for i, w in enumerate(weeks):
+            weekly[i][pid] = max(0, model.week_points(pid, w) * ok[i] * nudge.get(pid, 1))
+    pos = {i: p["element_type"] for i, p in P.items()}
+    seen = eye_test(P, eye, live)
+    managers = sum(num(p["selected_by_percent"]) for p in P.values()) and (data.get("total_players") or 0)
+    names = {i: p["web_name"] for i, p in P.items()}
+
+    def games(pid, w):
+        t, out = P[pid]["team"], []
+        for f in model.games.get((t, w), []):
+            home = f["team_h"] == t
+            opp = f["team_a"] if home else f["team_h"]
+            g = model.home if home else 1 / model.home
+            k = pos[pid]
+            attack = model.dfn[opp] * g
+            defend = g / model.att[opp]
+            ease = defend if k <= 2 else attack
+            level = 1 if ease > 1.25 else 2 if ease > 1.08 else 3 if ease > 0.92 else 4 if ease > 0.78 else 5
+            out.append([teams[opp], "H" if home else "A", level])
+        return out
+
+    def card(pid, w=0):
+        p = P[pid]
+        return dict(name=p["web_name"], team=teams[p["team"]], pos=POS[pos[pid]],
+                    pts=round(weekly[w][pid], 1), news=p.get("news") or "", games=games(pid, weeks[w]))
+
+    mine, squad = set(), None
+    if tid:
+        sq = load_squad(tid, data, moves)
+        mine = set(sq["ids"])
+        print("Planning ahead (this can take up to a minute)...")
+        best, singles, doubles = suggest_transfers(sq, P, weekly, pos)
+        chips = open_chips(sq, data, weeks[0])
+        plan = plan_ahead(sq, P, weekly, weeks, pos, chips,
+                          (tuple(best["outs"]), tuple(best["ins"])) if best else ((), ()))
+        now = plan["steps"][0]
+        choice = None
+        if now["ins"] and now["chip"] != "wildcard":
+            choice = dict(outs=now["outs"], ins=now["ins"], hit=now["hit"],
+                          gain=squad_value(now["ids"], weekly, pos) - squad_value(sq["ids"], weekly, pos))
+
+        def move(x):
+            return dict(outs=[names[i] for i in x["outs"]], ins=[names[i] for i in x["ins"]],
+                        eye=[seen[i][0] if i in seen else None for i in x["ins"]],
+                        gain=round(x["gain"], 1), hit=x["hit"],
+                        left=(sq["bank"] + sum(sq["selling"][i] for i in x["outs"])
+                              - sum(P[i]["now_cost"] for i in x["ins"])) / 10)
+
+        def points(x, k):
+            s, _, cap, bench = best_team(x["ids"], weekly[k], pos)
+            extra = sum(weekly[k][b] for b in bench) if x["chip"] == "bboost" else 0
+            return s + weekly[k][cap[0]] * (2 if x["chip"] == "3xc" else 1) + extra - x["hit"]
+
+        def lineup(ids):
+            s, xi, cap, bench = best_team(ids, weekly[0], pos)
+            return dict(total=round(s + weekly[0][cap[0]], 1), xi=[card(i) for i in xi],
+                        captain=names[cap[0]], vice=names[cap[1]], bench=[card(i) for i in bench],
+                        captains=[dict(card(i), haul=round(100 * danger[i][0]), blank=round(100 * danger[i][1]),
+                                       owned=num(P[i]["selected_by_percent"]))
+                                  for i in sorted(xi, key=lambda i: -weekly[0][i])[:5]])
+        after = now["ids"]
+        danger = {i: model.risk(i, weeks[0], min(1, weekly_ok[i] * nudge.get(i, 1))) for i in after}
+        problems += [f"{w} (already made, or not a valid swap)" for w in sq["warnings"]]
+        squad = dict(name=sq["name"], bank=sq["bank"] / 10, ft=sq["ft"],
+                     choice=move(choice) if choice else None,
+                     singles=[move(x) for x in singles], doubles=[move(x) for x in doubles],
+                     lineup=lineup(after), chip=CHIP_NAMES.get(now["chip"]),
+                     plan=[dict(gw=x["gw"], outs=[names[i] for i in x["outs"]], ins=[names[i] for i in x["ins"]],
+                                hit=x["hit"], chip=CHIP_NAMES.get(x["chip"]), ft=x["ft"], bank=x["bank"] / 10,
+                                captain=names[best_team(x["ids"], weekly[k], pos)[2][0]], pts=round(points(x, k), 1),
+                                squad=[names[i] for i in x["ids"]] if x["chip"] in ("wildcard", "freehit") else [])
+                           for k, x in enumerate(plan["steps"])],
+                     plan_gain=round(plan["total"] - plan["still"], 1),
+                     chips=chip_advice(sq, data, weeks, weekly, pos, names,
+                                       lambda i, w: len(model.games.get((P[i]["team"], w), []))))
+    kinds = {2: "defenders", 3: "midfielders", 4: "forwards"}
+
+    def soft_spots(team):
+        return [[kinds[k], round((model.soft.get((team, k), 1) - 1) * 100)] for k in kinds]
+    matches = []
+    for f in fixtures:
+        if f["event"] == weeks[0]:
+            h, a = model.score(f)
+            matches.append(dict(home=teams[f["team_h"]], away=teams[f["team_a"]], hg=round(h, 2),
+                                ag=round(a, 2), hcs=round(100 * math.exp(-a)), acs=round(100 * math.exp(-h)),
+                                hs=soft_spots(f["team_h"]), as_=soft_spots(f["team_a"])))
+    matches.sort(key=lambda m: -max(m["hg"], m["ag"]))
+    rank = lambda d, up: {t: i + 1 for i, t in enumerate(sorted(d, key=lambda t: -d[t] if up else d[t]))}
+    ra, rd = rank(model.att, True), rank(model.dfn, False)
+    table = [dict(team=teams[t], att=round((model.att[t] - 1) * 100), dfn=round((model.dfn[t] - 1) * 100),
+                  ra=ra[t], rd=rd[t], soft=soft_spots(t)) for t in sorted(teams, key=lambda t: ra[t] + rd[t])]
+
+    def signals(pid):
+        out = [recent_trend(pid, live)]
+        if seen:
+            out = [x for x in out[0].split(", ") if not x.startswith("Chances")]
+            if pid in seen and seen[pid][1]:
+                out.append("Threat rising")
+        owners = managers * num(P[pid]["selected_by_percent"]) / 100
+        net = num(P[pid].get("transfers_in_event")) - num(P[pid].get("transfers_out_event"))
+        if num(P[pid]["selected_by_percent"]) >= 1 and owners and net / owners <= -0.08:
+            out.append("Being sold heavily, check the news")
+        for f in model.games.get((P[pid]["team"], weeks[0]), []):
+            opp = f["team_a"] if f["team_h"] == P[pid]["team"] else f["team_h"]
+            x = round((model.soft.get((opp, pos[pid]), 1) - 1) * 100)
+            if pos[pid] in kinds and abs(x) >= 6:
+                out.append(f"{teams[opp]} {'soft' if x > 0 else 'tough'} on {kinds[pos[pid]]}")
+        return "; ".join(x for x in out if x)
+    rows = []
+    for pid, p in P.items():
+        if p.get("status") == "u" or (num(p["minutes"]) <= 0 and pid not in mine):
+            continue
+        duties = [n for k, n in (("penalties_order", "Pens"),
+                                 ("corners_and_indirect_freekicks_order", "Corners"),
+                                 ("direct_freekicks_order", "Free kicks")) if p.get(k) == 1]
+        r = model.r[pid]
+        rows.append(dict(name=p["web_name"], team=teams[p["team"]], pos=POS[pos[pid]],
+                         price=p["now_cost"] / 10, owned=num(p["selected_by_percent"]),
+                         form=num(p["form"]), mins=round(r["share"] * 90), risk=[round(100 * x) for x in
+                         model.risk(pid, weeks[0], min(1, weekly_ok[pid] * nudge.get(pid, 1)))],
+                         xgi=round(r["p90"][0] + r["p90"][1], 2), duties=duties,
+                         news=p.get("news") or "", eye=seen[pid][0] if pid in seen else -1, trend=signals(pid), mine=pid in mine,
+                         noted=pid in chance or pid in nudge,
+                         points=[round(w[pid], 2) for w in weekly], games=[games(pid, w) for w in weeks]))
+    print("Testing it on past gameweeks...")
+    return dict(weeks=weeks, deadline=upcoming[0]["deadline_time"],
+                made=today.isoformat(), players=rows, squad=squad,
+                problems=problems, matches=matches, table=table, odds=len(odds),
+                test=test or backtest(data, fixtures, live, last))
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FPL Assistant</title><style>
+:root{--bg:#f6f7f5;--card:#fff;--ink:#17211b;--soft:#5b6860;--line:#dde2dd;--accent:#146c43;--warn:#a84a16;
+--d1:#a9dcbd;--d2:#d3ecdc;--d3:#e8ebe8;--d4:#f8d9cd;--d5:#e8a492}
+@media(prefers-color-scheme:dark){:root{--bg:#121714;--card:#1a211d;--ink:#e8eee9;--soft:#9daaa1;--line:#2d3731;
+--accent:#6fcf9b;--warn:#f0a070;--d1:#1f6b45;--d2:#24503a;--d3:#343d37;--d4:#6b3a2b;--d5:#8f3a26}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1200px;margin:auto;padding:28px 18px 70px}h1{margin:0;font-size:26px}h2{font-size:19px;margin:34px 0 10px}
+p{margin:4px 0}.soft,small{color:var(--soft)}.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:0 36px}
+.lead{font-size:20px;font-weight:650;line-height:1.35;margin:0 0 4px}
+.wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}
+table{border-collapse:collapse;width:100%}th,td{padding:8px 11px;text-align:right;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+tr:last-child td{border-bottom:0}th{font-size:13px;color:var(--soft);font-weight:600}.l{text-align:left}.rank td,.rank th{white-space:nowrap}
+th button{all:unset;cursor:pointer}th button:focus-visible{outline:2px solid var(--accent)}th[aria-sort]{color:var(--accent)}
+small{display:block;white-space:normal;max-width:240px}.news{color:var(--warn)}.big{font-weight:700;font-size:16px}
+.tag{color:var(--accent);font-weight:600}.fx{display:inline-block;min-width:58px;text-align:center;font-size:12px;padding:3px 5px;margin-right:3px;border-radius:4px;background:var(--d3)}
+.d1{background:var(--d1)}.d2{background:var(--d2)}.d4{background:var(--d4)}.d5{background:var(--d5)}.bench td{color:var(--soft)}
+.controls{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0}label{display:grid;gap:3px;font-size:13px;color:var(--soft)}
+select,input{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:7px 9px;height:38px}
+</style></head><body><main><h1>FPL Assistant</h1><p id="meta" class="soft"></p><div id="probs"></div><div id="mine"></div>
+<div id="games"></div><h2>Player rankings</h2><div class="controls">
+<label>Position<select id="pos"><option value="">All</option><option value="GKP">Goalkeepers</option><option value="DEF">Defenders</option><option value="MID">Midfielders</option><option value="FWD">Forwards</option></select></label>
+<label>Look ahead<select id="span"></select></label>
+<label>Show<select id="who"><option value="">Everyone</option><option value="1">My squad</option><option value="0">Not in my squad</option></select></label>
+<label>Max price (£m)<input id="price" type="number" step="0.5" placeholder="Any" style="width:100px"></label>
+<label>Max owned (%)<input id="owned" type="number" placeholder="Any" style="width:100px"></label>
+<label>Player or team<input id="find" placeholder="Name or e.g. LIV"></label></div>
+<div class="wrap rank"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div><p id="count" class="soft"></p>
+<div id="teams"></div><div id="test"></div></main><script>
+const D=__DATA__,$=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fx=g=>g.length?g.map(m=>`<span class="fx d${m[2]}">${esc(m[0])} (${m[1]})</span>`).join(""):'<span class="fx">Blank</span>';
+const and=a=>a.map(esc).join(" and "),W=D.weeks;
+$("meta").textContent=`Gameweek ${W[0]} deadline: ${new Date(D.deadline).toLocaleString([],{weekday:"short",day:"numeric",month:"short",hour:"numeric",minute:"2-digit"})} your time. Data from ${new Date(D.made).toLocaleString([],{weekday:"short",hour:"numeric",minute:"2-digit"})}.`;
+if(D.problems.length)$("probs").innerHTML=`<p class="news">Could not use these lines from your notes: ${D.problems.map(esc).join("; ")}</p>`;
+const S=D.squad;if(S){const c=S.choice,L=S.lineup;
+const mv=x=>`<tr><td class="l">${and(x.outs)} → <b>${and(x.ins)}</b></td><td>+${x.gain.toFixed(1)}</td><td>${x.hit?"-"+x.hit:"Free"}</td><td>£${x.left.toFixed(1)}m</td><td>${x.eye.map(e=>e===null?"–":e).join(", ")}</td></tr>`;
+const row=(p,b)=>`<tr class="${b?"bench":""}"><td class="l">${esc(p.name)}${!b&&p.name===L.captain?' <span class="tag">Captain</span>':!b&&p.name===L.vice?' <span class="tag">Vice</span>':""}${p.news?`<small class="news">${esc(p.news)}</small>`:""}</td><td class="l">${p.pos}</td><td class="l">${fx(p.games)}</td><td>${p.pts.toFixed(1)}</td></tr>`;
+const cap=L.captains,lead=cap.reduce((a,b)=>b.owned>=20&&b.pts>=cap[0].pts-1?(a&&a.pts>=b.pts?a:b):a,null)||cap[0],bold=cap.filter(p=>p.owned<20&&p.pts>=cap[0].pts-1.5).sort((a,b)=>b.haul-a.haul)[0];
+const act=x=>[x.chip?`<b>${x.chip}</b>`:"",x.ins.length&&x.chip!=="Wildcard"?`${and(x.outs)} → <b>${and(x.ins)}</b>${x.hit?` (-${x.hit} hit)`:""}`:"",x.squad.length?`<small style="max-width:520px">${x.squad.map(esc).join(", ")}</small>`:""].filter(Boolean).join("<br>")||"Save the transfer";
+$("mine").innerHTML=`<h2>This week for ${esc(S.name)}</h2><div class="two"><section>
+<p class="lead">${S.chip?`Play your ${S.chip}`:""}${S.chip&&c?"<br>":""}${c?`Transfer: ${and(c.outs)} out, ${and(c.ins)} in`:S.chip?"":"Save your transfer"}</p>
+<p>${c?`Adds about ${c.gain.toFixed(1)} points over the next ${W.length} gameweeks${c.hit?`, before the ${c.hit}-point hit`:""}.`:S.chip?"The new squad or timing is in the plan below. A chip cannot be taken back once the deadline passes, so check the team news and that you agree first.":"No move is worth more than saving the transfer for later."}</p>
+<p class="soft">${S.ft} free transfer${S.ft===1?"":"s"} (worked out from your history), £${S.bank.toFixed(1)}m in the bank.</p>
+<h2>Captain options</h2><div class="wrap"><table><tr><th class="l">Player</th><th class="l">Match</th><th>As captain</th><th>10+ chance</th><th>2 or less</th><th>Owned</th></tr>${cap.map(p=>`<tr><td class="l">${esc(p.name)}</td><td class="l">${fx(p.games)}</td><td>${(2*p.pts).toFixed(1)}</td><td>${p.haul}%</td><td>${p.blank}%</td><td>${p.owned.toFixed(0)}%</td></tr>`).join("")}</table></div>
+<p class="soft">Protecting a lead: ${esc(lead.name)}. ${bold?`Chasing: ${esc(bold.name)}, owned by fewer managers.`:"Chasing: no low-owned captain in your team is close enough to be worth it."}</p>
+<h2>Other moves to consider</h2><div class="wrap"><table><tr><th class="l">Move</th><th>Points</th><th>Cost</th><th>Bank after</th><th>Eye test</th></tr>${S.singles.concat(S.doubles).map(mv).join("")}</table></div></section>
+<section><p class="lead">Line-up: about ${L.total.toFixed(0)} points</p><p class="soft">${c||S.chip?"Assumes you follow the advice for this week. ":""}Bench is in order.</p>
+<div class="wrap" style="margin-top:12px"><table>${L.xi.map(p=>row(p)).join("")}${L.bench.map(p=>row(p,1)).join("")}</table></div></section></div>
+<h2>Your plan for the next ${W.length} gameweeks</h2><p>Following it is worth about ${S.plan_gain.toFixed(0)} points more than making no changes. Only act on this week's line: the rest will change with injuries and form.</p>
+<div class="wrap" style="margin-top:10px"><table><tr><th>GW</th><th class="l">What to do</th><th class="l">Captain</th><th>Free transfers</th><th>Bank after</th><th>Est. points</th></tr>${S.plan.map(x=>`<tr><td>${x.gw}</td><td class="l">${act(x)}</td><td class="l">${esc(x.captain)}</td><td>${x.ft}</td><td>£${x.bank.toFixed(1)}m</td><td>${x.pts.toFixed(0)}</td></tr>`).join("")}</table></div>
+<h2>Chips you have left</h2><div class="two">${S.chips.length?S.chips.map(c=>`<p><b>${esc(c.name)}</b> <span class="${c.left<=3?"news":"soft"}">(use by gameweek ${c.expires})</span><br>${esc(c.text)}</p>`).join(""):"<p>None available right now.</p>"}</div>`}
+W.forEach((w,i)=>$("span").add(new Option(i?`Next ${i+1} gameweeks`:`Gameweek ${w} only`,i+1)));$("span").value=W.length;
+const cols=[["name","Player",1],["price","Price"],["total","Est. points"],["next","Next week"],["haul","10+ chance"],["blank","2 or less"],["value","Points per £m"],["form","Form"],["xgi","xG+xA per 90"],["mins","Exp. minutes"],["owned","Owned %"],["eye","Eye test"],["trend","Signals",1],[null,"Fixtures",1]];
+let key="total",dir=-1;function draw(){const n=+$("span").value,q=$("find").value.trim().toLowerCase(),mp=+$("price").value||1e9,mo=$("owned").value===""?1e9:+$("owned").value,who=$("who").value;
+$("head").innerHTML="<th>#</th>"+cols.map(([k,t,l])=>`<th class="${l?"l":""}" ${k===key?`aria-sort="${dir<0?"descending":"ascending"}"`:""}>${k?`<button data-k="${k}">${t}${k===key?(dir<0?" ↓":" ↑"):""}</button>`:t}</th>`).join("");
+let r=D.players.map(p=>{const total=p.points.slice(0,n).reduce((a,b)=>a+b,0);return{...p,total,next:p.points[0],haul:p.risk[0],blank:p.risk[1],value:total/p.price}}).filter(p=>(!$("pos").value||p.pos===$("pos").value)&&p.price<=mp&&p.owned<=mo&&(who===""||p.mine===(who==="1"))&&(!q||(p.name+" "+p.team).toLowerCase().includes(q)));
+r.sort((a,b)=>dir*(typeof a[key]==="string"?a[key].localeCompare(b[key]):a[key]-b[key]));$("count").textContent=`Showing ${Math.min(100,r.length)} of ${r.length} players. Fixture colours are based on scoring for midfielders and forwards, and on clean sheets for defenders and goalkeepers. Eye test is a score out of 100 against players in the same position, from box touches, chances created and shots over the last four gameweeks. Use it to choose between close options: it does not change the estimated points, and a dash means too few minutes.`;
+$("body").innerHTML=r.slice(0,100).map((p,i)=>`<tr><td>${i+1}</td><td class="l"><b>${esc(p.name)}</b>${p.mine?' <span class="tag">Mine</span>':""}<small>${p.team} · ${p.pos}${p.duties.length?" · "+p.duties.join(", "):""}${p.noted?" · your note applied":""}</small>${p.news?`<small class="news">${esc(p.news)}</small>`:""}</td><td>£${p.price.toFixed(1)}</td><td class="big">${p.total.toFixed(1)}</td><td>${p.next.toFixed(1)}</td><td>${p.haul}%</td><td>${p.blank}%</td><td>${p.value.toFixed(2)}</td><td>${p.form.toFixed(1)}</td><td>${p.xgi.toFixed(2)}</td><td>${p.mins}</td><td>${p.owned.toFixed(1)}</td><td class="${p.eye>=80?"tag":p.eye>=0&&p.eye<=20?"news":""}">${p.eye<0?"–":p.eye}</td><td class="l">${p.trend}</td><td class="l">${p.games.slice(0,n).map(fx).join("")}</td></tr>`).join("")}
+$("head").onclick=e=>{const b=e.target.closest("button");if(!b)return;const k=b.dataset.k;if(k===key)dir*=-1;else{key=k;dir=k==="name"?1:-1}draw()};
+["pos","span","who","price","owned","find"].forEach(i=>$(i).addEventListener("input",draw));draw();
+const sp=(a,n)=>{const w=a.filter(x=>Math.abs(x[1])>=6).map(x=>`${x[1]>0?"soft":"tough"} on ${x[0]}`);return w.length?`${n} ${w.join(", ")}`:""};
+$("games").innerHTML=`<h2>Gameweek ${W[0]} match-ups</h2><p class="soft" style="margin-bottom:10px">${D.odds?`Uses bookmaker odds for ${D.odds} of ${D.matches.length} matches.`:"Bookmaker odds for these matches are not out yet, so this uses the model alone. They usually appear on Friday afternoon UK time for weekend games and Tuesday for midweek ones. Run the app again after that."}</p><div class="wrap"><table><tr><th class="l">Match</th><th>Expected goals</th><th class="l">Clean sheet chance</th><th class="l">Weak and strong spots</th></tr>${D.matches.map(m=>`<tr><td class="l"><b>${m.home}</b> v <b>${m.away}</b></td><td>${m.hg.toFixed(1)} – ${m.ag.toFixed(1)}</td><td class="l">${m.home} ${m.hcs}%, ${m.away} ${m.acs}%</td><td class="l">${[sp(m.hs,m.home),sp(m.as_,m.away)].filter(Boolean).join("; ")||"Nothing clear"}</td></tr>`).join("")}</table></div>`;
+const sg=x=>(x>0?"+":"")+x+"%";$("teams").innerHTML=`<h2>Team strengths and weaknesses</h2><p class="soft">Compared with an average team, adjusted for who they have played. The last three columns show what each team gives up to that position beyond its overall defence.</p><div class="wrap" style="margin-top:10px"><table><tr><th class="l">Team</th><th>Chances created</th><th>Chances conceded</th><th>To defenders</th><th>To midfielders</th><th>To forwards</th></tr>${D.table.map(t=>`<tr><td class="l"><b>${t.team}</b></td><td>${sg(t.att)} (${t.ra})</td><td>${sg(t.dfn)} (${t.rd})</td>${t.soft.map(x=>`<td class="${x[1]>=6?"tag":""}">${sg(x[1])}</td>`).join("")}</tr>`).join("")}</table></div>`;
+const T=D.test;$("test").innerHTML=`<h2>How it would have done</h2>`+(T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="wrap" style="max-width:760px"><table><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</table></div><p class="soft">"Top pick" is one player a week, so luck plays a big part. The other two columns are steadier. Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>");
+</script></body></html>"""
+
+
+def page(result):
+    return PAGE.replace("__DATA__", json.dumps(result).replace("<", "\\u003c"))
+
+
+def main():
+    print("Downloading the latest FPL data (the first run takes a little longer)...")
+    data, fixtures = download("bootstrap-static/"), download("fixtures/")
+    live = load_history(data["events"], fixtures)
+    last = load_last_season(data["events"])
+    eye = load_eye_stats(data["events"], fixtures, live)
+    tid = team_id()
+    if tid:
+        try:
+            result = build(data, fixtures, live, tid, last, eye)
+            (HERE / "my_team_id.txt").write_text(str(tid))
+        except NotFound:
+            print(f"\nFPL has no team with ID {tid}, so this run only has the rankings.")
+            (HERE / "my_team_id.txt").unlink(missing_ok=True)
+            result = build(data, fixtures, live, None, last, eye)
+    else:
+        result = build(data, fixtures, live, None, last, eye)
+    out = HERE / "fpl_assistant.html"
+    out.write_text(page(result), encoding="utf-8")
+    s = result["squad"]
+    if s:
+        c = s["choice"]
+        if s["chip"]:
+            print(f"\nChip:     {s['chip']}")
+        print("\nTransfer: " + (f"{' and '.join(c['outs'])} out, {' and '.join(c['ins'])} in "
+                                f"(+{c['gain']} points{', costs a hit' if c['hit'] else ''})" if c else "save it"))
+        print(f"Captain:  {s['lineup']['captain']} (vice {s['lineup']['vice']})")
+    if result["test"]:
+        print("\nTest on past gameweeks (average points of each method's top 20 picks):")
+        for r in result["test"]["rows"]:
+            print(f"  {r['name']:<22} {r['top']:.2f}")
+    print(f"\nFull page saved to {out}")
+    webbrowser.open(out.as_uri())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        import traceback
+        traceback.print_exc()
+        print(f"\nSomething went wrong: {error}")
+        sys.exit(1)

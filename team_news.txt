@@ -1,0 +1,21 @@
+# Press conference news for Gameweek 17, gathered on 24 December 2026.
+# The percentages are estimates from what managers said, not official figures.
+# Injuries and bans that FPL already shows are mostly left out.
+# Edit any line you disagree with. This section is ignored after Gameweek 17.
+
+[GW17]
+Haaland = 90        # Available, but Maresca says he needs a rest at some point
+João Pedro = 70     # Back in training; Alonso decides on Saturday
+Saka = 0            # Not being rushed back
+Virgil = 15         # Has not trained with the team
+Jacquet = 85        # Possibly affected by illness
+Szoboszlai = 85     # Recently ill
+Evanilson = 85      # Rotation planned
+Maddison = 80       # Will not start every game
+Burn = 35           # "Big question mark"
+Gudmundsson = 15    # Very doubtful
+Stach = 15          # Very doubtful, rib knock
+Okafor = 45         # Back in team training
+Rudoni = 55         # Shoulder being assessed
+Hackney = 50        # Knock, manager did not comment
+Smith Rowe = 60     # Expected to be ready after a hip problem
