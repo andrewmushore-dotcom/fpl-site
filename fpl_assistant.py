@@ -1090,7 +1090,7 @@ def plan_ahead(sq, players, weekly, weeks, pos, chips, move=((), ()), width=14):
     plan = beam[0]
     still = sum(week_score(first["ids"], w)[0] for w in range(n))
     return dict(steps=plan["steps"], total=sum(x["pts"] for x in plan["steps"]), still=still,
-                left=plan["left"])
+                left=plan["left"], fresh=fresh, onceoff=onceoff)
 
 
 CHIP_NAMES = {"wildcard": "Wildcard", "freehit": "Free Hit", "bboost": "Bench Boost",
@@ -1139,6 +1139,132 @@ def chip_advice(sq, data, weeks, weekly, pos, names, games_count):
         out.append(dict(name=CHIP_NAMES.get(c["name"], c["name"]), text=text,
                         expires=c["stop_event"], left=left))
     return sorted(out, key=lambda x: x["left"])
+
+
+def explain(sq, plan, best, singles, chips, weekly, weeks, pos, players, names, ok, minutes, games,
+            seen, danger, outlook):
+    """Short plain-English reasons for this week's advice, as [title, text] pairs."""
+    now, ids, n, out = plan["steps"][0], sq["ids"], len(weeks), []
+    span = f"the next {n} gameweeks" if n > 1 else "this gameweek"
+
+    def week(x, k):
+        s, _, cap, bench = best_team(x, weekly[k], pos)
+        return s + weekly[k][cap[0]], sum(weekly[k][b] for b in bench), weekly[k][cap[0]], cap[0]
+
+    def count(k, one, many):
+        return f"{k} {one if k == 1 else many}"
+
+    def squad_trouble():
+        eleven = best_team(ids, weekly[0], pos)[1]
+        bits = []
+        blank = sum(not games(i, weeks[0]) for i in ids)
+        hurt = sum(ok[i] < 0.75 for i in ids)
+        hard = sum(bool(g) and min(m[2] for m in g) >= 4 for g in (games(i, weeks[0]) for i in eleven))
+        if blank:
+            bits.append(f"{count(blank, 'player has', 'players have')} no match")
+        if hurt:
+            bits.append(f"{count(hurt, 'player is', 'players are')} injured, banned or doubtful")
+        if hard >= 4:
+            bits.append(f"{hard} of your best 11 have hard matches")
+        return f"In your current squad, {' and '.join([', '.join(bits[:-1]), bits[-1]] if len(bits) > 1 else bits)}." if bits else ""
+
+    chip = now["chip"]
+    if chip:
+        c = next(x for x in chips if x["name"] == chip and x["start_event"] <= weeks[0] <= x["stop_event"])
+        open_ = [k for k, w in enumerate(weeks) if w <= c["stop_event"]]
+        if chip == "wildcard":
+            gain = squad_value(plan["fresh"][0], weekly, pos) - squad_value(ids, weekly, pos)
+            text = [f"Rebuilding changes {count(len(now['ins']), 'player', 'players')} and is worth about "
+                    f"{gain:.0f} points over {span}, compared with keeping your squad as it is.", squad_trouble()]
+        else:
+            if chip == "freehit":
+                gains = {k: week(plan["onceoff"][k], k)[0] - week(ids, k)[0] for k in open_ if k in plan["onceoff"]}
+                text = [f"A one-week squad is estimated at {week(plan['onceoff'][0], 0)[0]:.0f} points, against "
+                        f"{week(ids, 0)[0]:.0f} for your own team.", squad_trouble()]
+            elif chip == "bboost":
+                gains = {k: week(now["ids"], k)[1] for k in open_}
+                text = [f"Your bench is estimated at {gains[0]:.0f} points this week, which would normally not count."]
+            else:
+                gains = {k: week(now["ids"], k)[2] for k in open_}
+                who = week(now["ids"], 0)[3]
+                double = len(games(who, weeks[0])) > 1
+                text = [f"{names[who]} is estimated at {gains[0]:.1f} points{', with two matches this week' if double else ''}, "
+                        "and this chip counts them one extra time."]
+            others = {k: v for k, v in gains.items() if k}
+            if others:
+                k = max(others, key=others.get)
+                if abs(others[k] - gains[0]) < 0.5:
+                    text.append(f"Gameweek {weeks[k]} looks about as good, so the timing is a close call.")
+                elif others[k] <= gains[0]:
+                    text.append(f"It is the best week for it in this plan: the next best is gameweek {weeks[k]}, "
+                                f"at about {others[k]:.0f} extra points against {gains[0]:.0f} now.")
+                elif plan["steps"][k]["chip"]:
+                    text.append(f"Gameweek {weeks[k]} looks better for it, but the plan uses your "
+                                f"{CHIP_NAMES[plan['steps'][k]['chip']]} then, and you can only play one a week.")
+        left = c["stop_event"] - weeks[0]
+        if left < n:
+            text.append("This is the last week you can use it." if not left else
+                        f"You lose it if it is not used by gameweek {c['stop_event']}, so there is little reason to save it.")
+        else:
+            text.append("That beats what the app expects from saving it for a double gameweek later.")
+        out.append([CHIP_NAMES[chip], " ".join(x for x in text if x)])
+
+    ahead = {i: sum(w[i] for w in weekly) for i in weekly[0]}
+
+    def why_out(i):
+        if ok[i] < 0.75:
+            return (players[i].get("news") or "he may not play").rstrip(".")
+        if minutes(i) < 50:
+            return "he is not playing enough minutes"
+        hard = sum(bool(g) and min(m[2] for m in g) >= 4 for g in (games(i, w) for w in weeks))
+        return f"{hard} of his next {n} gameweeks are hard" if hard * 2 >= n and hard > 1 else ""
+
+    def why_in(i):
+        good = sum(any(m[2] <= 2 for m in games(i, w)) for w in weeks)
+        bits = [f"{good} of his next {n} gameweeks are favourable" if good * 2 >= n and good > 1 else "",
+                "he takes penalties" if players[i].get("penalties_order") == 1 else "",
+                f"his eye test is {seen[i][0]} out of 100" if i in seen and seen[i][0] >= 80 else ""]
+        return " and ".join([x for x in bits if x][:2])
+    if chip in ("wildcard", "freehit"):
+        if chip == "freehit":
+            out.append(["No transfer", "Your own squad comes back next week, so your free transfers are kept for then."])
+    elif now["ins"]:
+        text = []
+        order = lambda x: sorted(x, key=lambda i: (pos[i], -ahead[i]))
+        for a, b in zip(order(now["outs"]), order(now["ins"])):
+            line = f"{names[b]} is estimated at {ahead[b]:.0f} points over {span}, against {ahead[a]:.0f} for {names[a]}."
+            for who, why in ((b, why_in(b)), (a, why_out(a))):
+                if why:
+                    line += f" {names[who]}: {why}."
+            text.append(line)
+        gain = squad_value(now["ids"], weekly, pos) - squad_value(ids, weekly, pos)
+        if now["hit"]:
+            text.append(f"It costs {now['hit']} points now, but should still leave you about {gain - now['hit']:.0f} better off.")
+        elif gain < MIN_GAIN * len(now["ins"]) + 1:
+            text.append("The gain is small, so this is a close call.")
+        out.append(["Transfer", " ".join(text)])
+    else:
+        top = singles[0] if singles else None
+        if not top or top["gain"] < 0.2:
+            text = "No move you can afford improves your team, so keep it for a later week."
+        else:
+            move = f"{names[top['outs'][0]]} to {names[top['ins'][0]]}"
+            if top["hit"]:
+                text = (f"You have no free transfer. The best move, {move}, adds about {max(0, top['gain']):.1f} points "
+                        f"over {span}, which does not cover the 4-point cost.")
+            else:
+                text = (f"The best move, {move}, adds only about {max(0, top['gain']):.1f} points over {span}. "
+                        + (f"The app looks for at least {MIN_GAIN:.0f}, because a saved transfer lets you make two good "
+                           "moves in a later week." if sq["ft"] < 5 else "That is too little to be worth making."))
+        out.append(["No transfer", text])
+
+    cap = best_team(now["ids"], weekly[0], pos)[2]
+    text = f"{names[cap[0]]} has the highest estimate in your team, {weekly[0][cap[0]]:.1f} points before doubling"
+    gap = weekly[0][cap[0]] - weekly[0][cap[1]]
+    text += f", ahead of {names[cap[1]]} on {weekly[0][cap[1]]:.1f}." + (" That is close, so either is fine." if gap < 0.3 else "")
+    out.append(["Captain", f"{text} {outlook(cap[0])} He has a {100 * danger[cap[0]][0]:.0f}% chance of 10 or more points."
+                + (" He also takes penalties." if players[cap[0]].get("penalties_order") == 1 else "")])
+    return out
 
 
 # -------------------------------- run ---------------------------------
@@ -1229,6 +1355,33 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                                   for i in sorted(xi, key=lambda i: -weekly[0][i])[:5]])
         after = now["ids"]
         danger = {i: model.risk(i, weeks[0], min(1, weekly_ok[i] * nudge.get(i, 1))) for i in after}
+
+        def outlook(i):
+            goals = shut = 0
+            fs = model.games.get((P[i]["team"], weeks[0]), [])
+            for f in fs:
+                own, other = model.score(f) if f["team_h"] == P[i]["team"] else model.score(f)[::-1]
+                goals, shut = goals + own, max(shut, math.exp(-other))
+            if not fs:
+                return ""
+            if pos[i] <= 2:
+                return f"His team has about a {100 * shut:.0f}% chance of a clean sheet."
+            return f"His team is expected to score about {goals:.1f} goals{' over two matches' if len(fs) > 1 else ''}."
+        why = explain(sq, plan, best, singles, chips, weekly, weeks, pos, P, names, weekly_ok,
+                      lambda i: 90 * model.r[i]["share"], games, seen, danger, outlook)
+        advice = chip_advice(sq, data, weeks, weekly, pos, names,
+                             lambda i, w: len(model.games.get((P[i]["team"], w), [])))
+        planned = {}
+        for x in plan["steps"]:
+            if x["chip"]:
+                planned.setdefault(CHIP_NAMES[x["chip"]], x["gw"])
+        for x in advice:
+            if x["name"] in planned and planned[x["name"]] <= x["expires"]:
+                x["text"] = ("Suggested this week. The reason is at the top." if planned[x["name"]] == weeks[0]
+                             else f"Pencilled in for gameweek {planned[x['name']]} in the plan above.")
+            elif x["expires"] <= weeks[-1]:
+                x["text"] = ("Likely to go unused. You can only play one chip a week, and your others are "
+                             "expected to gain more before this one expires.")
         problems += [f"{w} (already made, or not a valid swap)" for w in sq["warnings"]]
         squad = dict(name=sq["name"], bank=sq["bank"] / 10, ft=sq["ft"],
                      choice=move(choice) if choice else None,
@@ -1240,8 +1393,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                                 squad=[names[i] for i in x["ids"]] if x["chip"] in ("wildcard", "freehit") else [])
                            for k, x in enumerate(plan["steps"])],
                      plan_gain=round(plan["total"] - plan["still"], 1),
-                     chips=chip_advice(sq, data, weeks, weekly, pos, names,
-                                       lambda i, w: len(model.games.get((P[i]["team"], w), []))))
+                     chips=advice, why=why)
     kinds = {2: "defenders", 3: "midfielders", 4: "forwards"}
 
     def soft_spots(team):
@@ -1295,6 +1447,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
     return dict(weeks=weeks, deadline=upcoming[0]["deadline_time"],
                 made=today.isoformat(), players=rows, squad=squad,
                 problems=problems, matches=matches, table=table, odds=len(odds),
+                playing=next((e["id"] for e in data["events"] if e["is_current"] and e["id"] not in live), None),
                 test=test or backtest(data, fixtures, live, last))
 
 
@@ -1313,6 +1466,8 @@ p{margin:4px 0}.soft,small{color:var(--soft)}.two{display:grid;grid-template-col
 table{border-collapse:collapse;width:100%}th,td{padding:8px 11px;text-align:right;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
 tr:last-child td{border-bottom:0}th{font-size:13px;color:var(--soft);font-weight:600}.l{text-align:left}.rank td,.rank th{white-space:nowrap}
 th button{all:unset;cursor:pointer}th button:focus-visible{outline:2px solid var(--accent)}th[aria-sort]{color:var(--accent)}
+.why{margin:0 0 9px;max-width:62ch}[data-tip]{cursor:help;text-decoration:underline dotted;text-decoration-color:var(--soft);text-underline-offset:4px}th button[data-tip]{cursor:pointer}
+#tip{position:absolute;z-index:9;max-width:270px;padding:8px 11px;border-radius:6px;background:var(--ink);color:var(--bg);font-size:13px;line-height:1.4;pointer-events:none}
 small{display:block;white-space:normal;max-width:240px}.news{color:var(--warn)}.big{font-weight:700;font-size:16px}
 .tag{color:var(--accent);font-weight:600}.fx{display:inline-block;min-width:58px;text-align:center;font-size:12px;padding:3px 5px;margin-right:3px;border-radius:4px;background:var(--d3)}
 .d1{background:var(--d1)}.d2{background:var(--d2)}.d4{background:var(--d4)}.d5{background:var(--d5)}.bench td{color:var(--soft)}
@@ -1327,10 +1482,53 @@ select,input{font:inherit;color:var(--ink);background:var(--card);border:1px sol
 <label>Max owned (%)<input id="owned" type="number" placeholder="Any" style="width:100px"></label>
 <label>Player or team<input id="find" placeholder="Name or e.g. LIV"></label></div>
 <div class="wrap rank"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div><p id="count" class="soft"></p>
-<div id="teams"></div><div id="test"></div></main><script>
+<div id="teams"></div><div id="test"></div></main><div id="tip" role="tooltip" hidden></div><script>
 const D=__DATA__,$=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fx=g=>g.length?g.map(m=>`<span class="fx d${m[2]}">${esc(m[0])} (${m[1]})</span>`).join(""):'<span class="fx">Blank</span>';
 const and=a=>a.map(esc).join(" and "),W=D.weeks;
+if(D.playing)$("meta").insertAdjacentHTML("afterend",`<p class="news">Gameweek ${D.playing} is still being played. Its results are not included yet, so this advice may change. Check again once it finishes.</p>`);
+const TIPS={
+"Est. points":"How many points the app expects, over the gameweeks chosen in Look ahead or for that week of the plan.",
+"Next week":"Expected points in the next gameweek only.",
+"10+ chance":"The chance of scoring 10 or more points next gameweek, before any captain doubling. A big score, often called a haul.",
+"2 or less":"The chance of scoring 2 points or fewer next gameweek, including not playing at all. Often called a blank.",
+"Points per £m":"Expected points divided by price. It flatters cheap players, so use it for bench and budget picks.",
+"Form":"FPL's own figure: average points per match over the last 30 days.",
+"xG+xA per 90":"Expected goals plus expected assists per 90 minutes: how good his chances are, not whether they went in. Adjusted for price and last season.",
+"Exp. minutes":"Minutes he is likely to play next gameweek, judged from his recent pattern. Injury news is applied separately.",
+"Owned %":"The share of all FPL managers who own him.","Owned":"The share of all FPL managers who own him.",
+"Eye test":"A score out of 100 against players in his position, from touches in the box, chances created and shots over the last four gameweeks. It does not change the estimates: use it to choose between close options.",
+"Signals":"Things worth knowing: minutes or threat changing, a next opponent who is soft or tough on his position, or managers selling him heavily.",
+"Fixtures":"Coming opponents. H is home, A is away. Green is easier and red is harder.",
+"Price":"His current price. Yours may sell for less if he has risen since you bought him.",
+"As captain":"Expected points with the captain's doubling included.",
+"Match":"His opponent in the next gameweek, or the two teams playing.",
+"Points":"Expected points gained over the gameweeks ahead, before taking off any hit.",
+"Cost":"Free uses a free transfer. -4 means you pay a 4-point hit.",
+"Bank after":"Money left once the move is made.",
+"Move":"The player going out, then the player coming in.",
+"Free transfers":"How many you would have at the start of that gameweek.",
+"What to do":"The suggested transfer or chip. Only this week's line is meant to be followed now.",
+"Expected goals":"Goals each side is likely to score, home team first. It includes bookmaker odds when they are out.",
+"Clean sheet chance":"The chance that each team concedes no goals.",
+"Weak and strong spots":"Positions a team gives more (soft) or fewer (tough) chances to than you would expect.",
+"Chances created":"How good a team's chances are compared with an average team. The number in brackets is its rank, with 1 the best.",
+"Chances conceded":"How much a team gives away compared with average. A minus figure is good. The number in brackets is its rank, with 1 the best.",
+"To defenders":"How much more or less this team gives up to opposing defenders than expected.",
+"To midfielders":"How much more or less this team gives up to opposing midfielders than expected.",
+"To forwards":"How much more or less this team gives up to opposing forwards than expected.",
+"Top pick's points":"Average points of the one player each method rated highest each week.",
+"Average of its top 20":"Average points of the 20 players each method rated highest each week. The fairest single measure.",
+"Ranking accuracy (max 1)":"How closely each method's order matched the real order of scores. 0 is guessing and 1 is perfect.",
+"Captain options":"Your best captain choices for the next gameweek. Low ownership helps if you are chasing, high ownership is safer if you are ahead.",
+"Chips you have left":"Special one-time plays: Wildcard rebuilds your squad for good, Free Hit changes it for one week, Bench Boost counts your bench, and Triple Captain gives your captain three times his points instead of two.",
+"How it would have done":"A replay of past gameweeks, using only what was known before each one."};
+function tips(root){root.querySelectorAll("th,h2").forEach(h=>{const t=TIPS[h.textContent.replace(/[↓↑]/g,"").trim()];if(!t)return;const e=h.querySelector("button,span")||h;
+if(h.tagName==="H2"&&!h.firstElementChild){const s=document.createElement("span");s.textContent=h.textContent;h.replaceChildren(s);s.dataset.tip=t;s.tabIndex=0}else{e.dataset.tip=t;if(e.tagName!=="BUTTON")e.tabIndex=0}})}
+const tipBox=$("tip"),hideTip=()=>{tipBox.hidden=true};
+function showTip(e){const h=e.target.closest&&e.target.closest("[data-tip]");if(!h)return hideTip();tipBox.textContent=h.dataset.tip;tipBox.hidden=false;const q=h.getBoundingClientRect(),w=document.documentElement.clientWidth;
+tipBox.style.left=Math.max(8,Math.min(q.left+scrollX,w-tipBox.offsetWidth-8))+"px";const up=q.top+scrollY-tipBox.offsetHeight-6;tipBox.style.top=(up>0?up:q.bottom+scrollY+6)+"px"}
+["mouseover","focusin","click"].forEach(t=>document.addEventListener(t,showTip));document.addEventListener("focusout",hideTip);document.addEventListener("keydown",e=>{if(e.key==="Escape")hideTip()});
 $("meta").textContent=`Gameweek ${W[0]} deadline: ${new Date(D.deadline).toLocaleString([],{weekday:"short",day:"numeric",month:"short",hour:"numeric",minute:"2-digit"})} your time. Data from ${new Date(D.made).toLocaleString([],{weekday:"short",hour:"numeric",minute:"2-digit"})}.`;
 if(D.problems.length)$("probs").innerHTML=`<p class="news">Could not use these lines from your notes: ${D.problems.map(esc).join("; ")}</p>`;
 const S=D.squad;if(S){const c=S.choice,L=S.lineup;
@@ -1340,7 +1538,8 @@ const cap=L.captains,lead=cap.reduce((a,b)=>b.owned>=20&&b.pts>=cap[0].pts-1?(a&
 const act=x=>[x.chip?`<b>${x.chip}</b>`:"",x.ins.length&&x.chip!=="Wildcard"?`${and(x.outs)} → <b>${and(x.ins)}</b>${x.hit?` (-${x.hit} hit)`:""}`:"",x.squad.length?`<small style="max-width:520px">${x.squad.map(esc).join(", ")}</small>`:""].filter(Boolean).join("<br>")||"Save the transfer";
 $("mine").innerHTML=`<h2>This week for ${esc(S.name)}</h2><div class="two"><section>
 <p class="lead">${S.chip?`Play your ${S.chip}`:""}${S.chip&&c?"<br>":""}${c?`Transfer: ${and(c.outs)} out, ${and(c.ins)} in`:S.chip?"":"Save your transfer"}</p>
-<p>${c?`Adds about ${c.gain.toFixed(1)} points over the next ${W.length} gameweeks${c.hit?`, before the ${c.hit}-point hit`:""}.`:S.chip?"The new squad or timing is in the plan below. A chip cannot be taken back once the deadline passes, so check the team news and that you agree first.":"No move is worth more than saving the transfer for later."}</p>
+${S.why.map(x=>`<p class="why"><b>${esc(x[0])}:</b> ${esc(x[1])}</p>`).join("")}
+${S.chip?`<p class="why">${S.chip==="Wildcard"||S.chip==="Free Hit"?"The new squad is in the plan below. ":""}A chip cannot be taken back once the deadline passes, so check the team news and that you agree first.</p>`:""}
 <p class="soft">${S.ft} free transfer${S.ft===1?"":"s"} (worked out from your history), £${S.bank.toFixed(1)}m in the bank.</p>
 <h2>Captain options</h2><div class="wrap"><table><tr><th class="l">Player</th><th class="l">Match</th><th>As captain</th><th>10+ chance</th><th>2 or less</th><th>Owned</th></tr>${cap.map(p=>`<tr><td class="l">${esc(p.name)}</td><td class="l">${fx(p.games)}</td><td>${(2*p.pts).toFixed(1)}</td><td>${p.haul}%</td><td>${p.blank}%</td><td>${p.owned.toFixed(0)}%</td></tr>`).join("")}</table></div>
 <p class="soft">Protecting a lead: ${esc(lead.name)}. ${bold?`Chasing: ${esc(bold.name)}, owned by fewer managers.`:"Chasing: no low-owned captain in your team is close enough to be worth it."}</p>
@@ -1356,13 +1555,14 @@ let key="total",dir=-1;function draw(){const n=+$("span").value,q=$("find").valu
 $("head").innerHTML="<th>#</th>"+cols.map(([k,t,l])=>`<th class="${l?"l":""}" ${k===key?`aria-sort="${dir<0?"descending":"ascending"}"`:""}>${k?`<button data-k="${k}">${t}${k===key?(dir<0?" ↓":" ↑"):""}</button>`:t}</th>`).join("");
 let r=D.players.map(p=>{const total=p.points.slice(0,n).reduce((a,b)=>a+b,0);return{...p,total,next:p.points[0],haul:p.risk[0],blank:p.risk[1],value:total/p.price}}).filter(p=>(!$("pos").value||p.pos===$("pos").value)&&p.price<=mp&&p.owned<=mo&&(who===""||p.mine===(who==="1"))&&(!q||(p.name+" "+p.team).toLowerCase().includes(q)));
 r.sort((a,b)=>dir*(typeof a[key]==="string"?a[key].localeCompare(b[key]):a[key]-b[key]));$("count").textContent=`Showing ${Math.min(100,r.length)} of ${r.length} players. Fixture colours are based on scoring for midfielders and forwards, and on clean sheets for defenders and goalkeepers. Eye test is a score out of 100 against players in the same position, from box touches, chances created and shots over the last four gameweeks. Use it to choose between close options: it does not change the estimated points, and a dash means too few minutes.`;
-$("body").innerHTML=r.slice(0,100).map((p,i)=>`<tr><td>${i+1}</td><td class="l"><b>${esc(p.name)}</b>${p.mine?' <span class="tag">Mine</span>':""}<small>${p.team} · ${p.pos}${p.duties.length?" · "+p.duties.join(", "):""}${p.noted?" · your note applied":""}</small>${p.news?`<small class="news">${esc(p.news)}</small>`:""}</td><td>£${p.price.toFixed(1)}</td><td class="big">${p.total.toFixed(1)}</td><td>${p.next.toFixed(1)}</td><td>${p.haul}%</td><td>${p.blank}%</td><td>${p.value.toFixed(2)}</td><td>${p.form.toFixed(1)}</td><td>${p.xgi.toFixed(2)}</td><td>${p.mins}</td><td>${p.owned.toFixed(1)}</td><td class="${p.eye>=80?"tag":p.eye>=0&&p.eye<=20?"news":""}">${p.eye<0?"–":p.eye}</td><td class="l">${p.trend}</td><td class="l">${p.games.slice(0,n).map(fx).join("")}</td></tr>`).join("")}
+$("body").innerHTML=r.slice(0,100).map((p,i)=>`<tr><td>${i+1}</td><td class="l"><b>${esc(p.name)}</b>${p.mine?' <span class="tag">Mine</span>':""}<small>${p.team} · ${p.pos}${p.duties.length?" · "+p.duties.join(", "):""}${p.noted?" · your note applied":""}</small>${p.news?`<small class="news">${esc(p.news)}</small>`:""}</td><td>£${p.price.toFixed(1)}</td><td class="big">${p.total.toFixed(1)}</td><td>${p.next.toFixed(1)}</td><td>${p.haul}%</td><td>${p.blank}%</td><td>${p.value.toFixed(2)}</td><td>${p.form.toFixed(1)}</td><td>${p.xgi.toFixed(2)}</td><td>${p.mins}</td><td>${p.owned.toFixed(1)}</td><td class="${p.eye>=80?"tag":p.eye>=0&&p.eye<=20?"news":""}">${p.eye<0?"–":p.eye}</td><td class="l">${p.trend}</td><td class="l">${p.games.slice(0,n).map(fx).join("")}</td></tr>`).join("");tips($("head"))}
 $("head").onclick=e=>{const b=e.target.closest("button");if(!b)return;const k=b.dataset.k;if(k===key)dir*=-1;else{key=k;dir=k==="name"?1:-1}draw()};
 ["pos","span","who","price","owned","find"].forEach(i=>$(i).addEventListener("input",draw));draw();
 const sp=(a,n)=>{const w=a.filter(x=>Math.abs(x[1])>=6).map(x=>`${x[1]>0?"soft":"tough"} on ${x[0]}`);return w.length?`${n} ${w.join(", ")}`:""};
 $("games").innerHTML=`<h2>Gameweek ${W[0]} match-ups</h2><p class="soft" style="margin-bottom:10px">${D.odds?`Uses bookmaker odds for ${D.odds} of ${D.matches.length} matches.`:"Bookmaker odds for these matches are not out yet, so this uses the model alone. They usually appear on Friday afternoon UK time for weekend games and Tuesday for midweek ones. Run the app again after that."}</p><div class="wrap"><table><tr><th class="l">Match</th><th>Expected goals</th><th class="l">Clean sheet chance</th><th class="l">Weak and strong spots</th></tr>${D.matches.map(m=>`<tr><td class="l"><b>${m.home}</b> v <b>${m.away}</b></td><td>${m.hg.toFixed(1)} – ${m.ag.toFixed(1)}</td><td class="l">${m.home} ${m.hcs}%, ${m.away} ${m.acs}%</td><td class="l">${[sp(m.hs,m.home),sp(m.as_,m.away)].filter(Boolean).join("; ")||"Nothing clear"}</td></tr>`).join("")}</table></div>`;
 const sg=x=>(x>0?"+":"")+x+"%";$("teams").innerHTML=`<h2>Team strengths and weaknesses</h2><p class="soft">Compared with an average team, adjusted for who they have played. The last three columns show what each team gives up to that position beyond its overall defence.</p><div class="wrap" style="margin-top:10px"><table><tr><th class="l">Team</th><th>Chances created</th><th>Chances conceded</th><th>To defenders</th><th>To midfielders</th><th>To forwards</th></tr>${D.table.map(t=>`<tr><td class="l"><b>${t.team}</b></td><td>${sg(t.att)} (${t.ra})</td><td>${sg(t.dfn)} (${t.rd})</td>${t.soft.map(x=>`<td class="${x[1]>=6?"tag":""}">${sg(x[1])}</td>`).join("")}</tr>`).join("")}</table></div>`;
 const T=D.test;$("test").innerHTML=`<h2>How it would have done</h2>`+(T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="wrap" style="max-width:760px"><table><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</table></div><p class="soft">"Top pick" is one player a week, so luck plays a big part. The other two columns are steadier. Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>");
+tips(document);
 </script></body></html>"""
 
 
