@@ -57,6 +57,9 @@ ODDS_FEED = "https://www.football-data.co.uk/fixtures.csv"
 ODDS_NAMES = {"Man United": "Man Utd", "Tottenham": "Spurs", "Nottm Forest": "Nott'm Forest",
               "Sheffield United": "Sheffield Utd"}
 # Minutes model, fitted on about 45,000 player gameweeks from 2023-24 to 2026-27.
+# FPL's injury percentages are too hopeful. This is how often flagged regulars really played a
+# normal match, compared with fit ones (about 500 cases, 2025-26 and 2026-27).
+FLAG = {75: 0.60, 50: 0.30, 25: 0.07}
 # "next" is for the coming gameweek and "later" for the ones after it.
 MINUTES_MODEL = {"next": {"full": [-2.3524, 0.1033, -0.1257, -0.2457, 0.1457, -0.0348, 2.5421, 0.6043, 1.4293, 0.043, -0.8975, 0.2985, 0.0237, 0.4004],
                           "some": [-0.6421, -0.0546, 0.4122, 0.3521, 0.2232, -0.0256, 1.0975, -0.4407, 0.626, -0.4024, -0.4853, -0.0407, 0.1331, -0.2382],
@@ -673,7 +676,7 @@ def chances(p, deadlines, today):
         first = 100 if p.get("status") == "a" else 0
     first /= 100
     back = return_date(p.get("news"), today)
-    out = [first]
+    out = [FLAG.get(round(first * 100), first)]
     for i, d in enumerate(deadlines[1:], 1):
         if first == 1:
             out.append(1.0)
@@ -1200,7 +1203,7 @@ def when_to_move(outs, ins, sq, players, names, moves, to_play, after):
         paid = 2 * sell - price if sell < price else None
         new = price - 1
         lost += sell - (min(sell, new) if paid is None else paid + max(0, new - paid) // 2)
-    what = [f"{names[i]} is {'expected' if moves[i][2] else 'close'} to {'rise' if i in up else 'fall'} in price"
+    what = [f"{names[i]} is {'expected to' if moves[i][2] else 'close to a'} {'rise' if i in up else 'fall'} in price"
             for i in up + down]
     first = min(moves[i][1] for i in up + down)
     text = " and ".join(what) + f" at {{{{{first.isoformat()}}}}}. "
@@ -1352,6 +1355,49 @@ def explain(sq, plan, best, singles, chips, weekly, weeks, pos, players, names, 
 
 # -------------------------------- run ---------------------------------
 
+def check_sources(data, fixtures, live, last, eye, odds, gw):
+    """Check every source on every visit. Returns [name, status, text]; status is ok, wait or bad."""
+    out = []
+    n, clubs = len(data["elements"]), len(data["teams"])
+    fine = n >= 400 and clubs == 20 and len(fixtures) == 380
+    out.append(["Players, prices, injuries and fixtures (FPL)", "ok" if fine else "bad",
+                f"{n} players, {clubs} clubs, {len(fixtures)} matches."])
+    done = [e["id"] for e in data["events"] if e["finished"]]
+    missing = [g for g in done if g not in live]
+    # Goals credited to players should match the final scores, apart from own goals.
+    scored = sum(x["goals_scored"] for g in live.values() for x in g.values())
+    total = sum((f["team_h_score"] or 0) + (f["team_a_score"] or 0) for f in fixtures if f["event"] in live)
+    fair = total == 0 or 0.9 <= scored / total <= 1.001
+    out.append(["Past gameweek scores (FPL)", "ok" if not missing and fair else "bad",
+                f"All {len(live)} completed gameweeks loaded, and players' goals match the final scores."
+                if not missing and fair else
+                f"Missing gameweeks: {', '.join(map(str, missing))}." if missing else
+                "Players' goals do not match the final scores."])
+    same = seen = 0
+    for g in set(eye) & set(live):
+        for pid, x in live[g].items():
+            if x["minutes"] > 0:
+                seen += 1
+                same += pid in eye[g] and abs(eye[g][pid][0] - x["minutes"]) <= 5
+    agree = same / seen if seen else 0
+    behind = len(live) - len(eye)
+    out.append(["Eye test (FPL Core Insights)", "bad" if not seen or agree < 0.95 else "wait" if behind else "ok",
+                f"{len(eye)} of {len(live)} gameweeks. " + (f"Minutes agree with FPL for {100 * agree:.0f}% of players."
+                                                          if seen else "Not available, so it is left out.")])
+    known = sum(p.get("code") in last for p in data["elements"])
+    out.append(["Last season (vaastav FPL archive)", "ok" if known >= 200 else "bad",
+                f"Matched to {known} current players." if known else "Not available, so it is left out."])
+    games = sum(f["event"] == gw for f in fixtures)
+    out.append(["Bookmaker odds (football-data.co.uk)", "ok" if odds and len(odds) >= games * 0.7 else "wait",
+                f"{len(odds)} of {games} matches." if odds else
+                "Not out yet for this gameweek. They usually appear on Friday for weekends and Tuesday for midweek."])
+    stamp = ((data.get("game_config") or {}).get("status") or {}).get("price_change_last_updated")
+    if stamp:
+        old = (datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds() / 3600
+        out.append(["Price predictor (FPL)", "ok" if old < 6 else "wait", f"Updated {{{{{stamp}}}}}."])
+    return out
+
+
 def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None):
     today = datetime.now(timezone.utc)
     teams = {t["id"]: t["short_name"] for t in data["teams"]}
@@ -1364,6 +1410,10 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
     deadlines = [datetime.fromisoformat(e["deadline_time"].replace("Z", "+00:00")) for e in upcoming]
     if odds is None:
         odds = load_odds(data["teams"], fixtures, weeks[0])
+    health = check_sources(data, fixtures, live, last, eye, odds, weeks[0])
+    if any(name.startswith("Eye test") and state == "bad" for name, state, _ in health):
+        eye = {}                         # never use numbers that disagree with FPL
+    odds = {k: v for k, v in odds.items() if all(0.2 < x < 6 for x in v)}
     model = Model(data, fixtures, live, weeks[0], last, odds)
     P = model.players
     chance, nudge, moves, problems = read_notes(P, weeks[0], typed)
@@ -1463,6 +1513,13 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                       mine=i in mine)
                  for i in list(sq["ids"]) + [x for x in now["ins"] if x not in mine]
                  if prices.get(i) and (prices[i][0] < 0 or i not in mine)]
+        def bulletin(i):
+            q = P[i]
+            link = q.get("scout_news_link") or ""
+            return dict(name=names[i], news=q["news"], when=q.get("news_added"), mine=i in mine,
+                        link=link if link.startswith("https://") else "", chance=round(100 * weekly_ok[i]))
+        bulletins = [bulletin(i) for i in dict.fromkeys(list(sq["ids"]) + list(now["ins"]))
+                     if P[i].get("news") and weekly_ok[i] < 1]
         why = explain(sq, plan, best, singles, chips, weekly, weeks, pos, P, names, weekly_ok,
                       lambda i: 90 * model.r[i]["share"], games, seen, danger, outlook, timing)
         advice = chip_advice(sq, data, weeks, weekly, pos, names,
@@ -1489,7 +1546,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                                 squad=[names[i] for i in x["ids"]] if x["chip"] in ("wildcard", "freehit") else [])
                            for k, x in enumerate(plan["steps"])],
                      plan_gain=round(plan["total"] - plan["still"], 1),
-                     chips=advice, why=why, watch=watch)
+                     chips=advice, why=why, watch=watch, bulletins=bulletins)
     kinds = {2: "defenders", 3: "midfielders", 4: "forwards"}
 
     def soft_spots(team):
@@ -1515,7 +1572,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                 out.append("Threat rising")
         if pid in prices:
             up, _, sure = prices[pid]
-            out.append(f"Price {'expected' if sure else 'close'} to {'rise' if up > 0 else 'fall'} before the deadline")
+            out.append(f"Price {'expected to' if sure else 'close to a'} {'rise' if up > 0 else 'fall'} before the deadline")
         owners = managers * num(P[pid]["selected_by_percent"]) / 100
         net = num(P[pid].get("transfers_in_event")) - num(P[pid].get("transfers_out_event"))
         if num(P[pid]["selected_by_percent"]) >= 1 and owners and net / owners <= -0.08:
@@ -1545,7 +1602,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
     print("Testing it on past gameweeks...")
     return dict(weeks=weeks, deadline=upcoming[0]["deadline_time"],
                 made=today.isoformat(), players=rows, squad=squad,
-                problems=problems, matches=matches, table=table, odds=len(odds),
+                problems=problems, health=health, matches=matches, table=table, odds=len(odds),
                 playing=next((e["id"] for e in data["events"] if e["is_current"] and e["id"] not in live), None),
                 test=test or backtest(data, fixtures, live, last))
 
@@ -1568,7 +1625,7 @@ main{max-width:1180px;margin:auto;padding:24px 18px 60px}
 h1,h2,.big,.tabs button{font-family:"Barlow Condensed","Arial Narrow",sans-serif;font-weight:700}
 h1{margin:0 0 12px;font-size:32px;line-height:1.1}h2{font-size:24px;line-height:1.2;margin:0 0 8px}
 p{margin:0 0 9px;max-width:66ch}.soft{color:var(--soft)}small{display:block;font-size:13px;line-height:1.35;color:var(--soft)}
-.news,small.news{color:var(--warn)}.tag{color:var(--accent);font-weight:600}
+a{color:var(--accent)}.news,small.news{color:var(--warn)}.tag{color:var(--accent);font-weight:600}
 .band{background:var(--band);color:#fff;border-radius:10px;display:grid;grid-template-columns:1.7fr 1fr 1fr}
 .band>div{padding:16px 20px}.band>div+div{border-left:1px solid #ffffff2e}
 .band span{display:block;font-size:14px;color:#c9d3e8}.band .big{font-size:30px;line-height:1.12;margin:2px 0 3px}
@@ -1629,7 +1686,7 @@ main{padding:14px 12px 40px}.pl svg{width:38px;height:35px}.pl b{font-size:12px}
 <div id="t-games" role="tabpanel"></div></main><div id="tip" role="tooltip" hidden></div><script>
 const D=__DATA__,$=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fx=g=>g.length?g.map(m=>`<span class="fx d${m[2]}">${esc(m[0])} (${m[1]})</span>`).join(""):'<span class="fx">Blank</span>';
-const local=t=>new Date(t).toLocaleString([],{weekday:"long",hour:"numeric",minute:"2-digit"}),say=s=>esc(s).replace(/\{\{(.+?)\}\}/g,(_,t)=>local(t)+" your time");
+const local=t=>new Date(t).toLocaleString([],Math.abs(new Date(t)-Date.now())<5184e5?{weekday:"long",hour:"numeric",minute:"2-digit"}:{day:"numeric",month:"short"}),say=s=>esc(s).replace(/\{\{(.+?)\}\}/g,(_,t)=>local(t)+" your time");
 const and=a=>a.length>2?a.slice(0,-1).map(esc).join(", ")+" and "+esc(a[a.length-1]):a.map(esc).join(" and "),W=D.weeks,S=D.squad;
 const TIPS={
 "Est. points":"How many points the app expects, over the gameweeks chosen in Look ahead or for that week of the plan.",
@@ -1649,6 +1706,7 @@ const TIPS={
 "Match":"His opponent in the next gameweek, or the two teams playing.",
 "Points":"Expected points gained over the gameweeks ahead, before taking off any hit.",
 "Cost":"Free uses your free transfers. -4 or more is the points hit you pay.",
+"Team news":"FPL's own injury and ban reports, updated by the game after press conferences. Its percentages have proved too hopeful, so they are marked down here.",
 "Price watch":"Players in your team who may drop in price before the deadline, and suggested signings who may rise. Prices change at midnight UK time.",
 "Bank after":"Money left once the move is made.",
 "Move":"The player going out, then the player coming in.",
@@ -1674,6 +1732,7 @@ tipBox.style.left=Math.max(8,Math.min(q.left+scrollX,w-tipBox.offsetWidth-8))+"p
 /* notices */
 const note=t=>$("notes").insertAdjacentHTML("beforeend",`<p class="news">${t}</p>`);
 if(D.playing)note(`Gameweek ${D.playing} is still being played. Its results are not included yet, so this advice may change. Check again once it finishes.`);
+if(D.health.some(x=>x[1]==="bad"))note(`A data source has a problem: ${D.health.filter(x=>x[1]==="bad").map(x=>esc(x[0])).join("; ")}. See Data check on the Matches tab.`);
 if(D.problems.length)note(`Could not use these lines from your notes: ${D.problems.map(esc).join("; ")}`);
 /* summary */
 const end=new Date(D.deadline),when=end.toLocaleString([],{weekday:"short",day:"numeric",month:"short",hour:"numeric",minute:"2-digit"});
@@ -1691,7 +1750,8 @@ const pl=(p,b)=>`<li class="pl">${shirt(p)}${!b&&p.name===S.lineup.captain?'<spa
 if(S){const c=S.choice,L=S.lineup,cap=L.captains,lead=cap.reduce((a,b)=>b.owned>=20&&b.pts>=cap[0].pts-1?(a&&a.pts>=b.pts?a:b):a,null)||cap[0],bold=cap.filter(p=>p.owned<20&&p.pts>=cap[0].pts-1.5).sort((a,b)=>b.haul-a.haul)[0];
 $("t-team").innerHTML=`<div class="home"><section style="grid-area:why"><h2>Why</h2>${S.why.map(x=>`<p><b>${esc(x[0])}:</b> ${say(x[1])}</p>`).join("")}
 ${S.chip?`<p>${S.chip==="Wildcard"||S.chip==="Free Hit"?"The new squad is on the pitch here. ":""}A chip cannot be taken back once the deadline passes, so check the team news and that you agree first.</p>`:""}
-${S.watch.length?`<h2 style="margin-top:22px">Price watch</h2><p class="soft">From FPL's own predictor. It is a guide, not a guarantee.</p><ul style="margin:0;padding-left:20px">${S.watch.map(x=>`<li><b>${esc(x.name)}</b> ${x.sure?"expected":"close"} to ${x.up?"rise":"fall"}, ${local(x.when)}</li>`).join("")}</ul>`:""}</section>
+<h2 style="margin-top:22px">Team news</h2>${S.bulletins.length?`<ul style="margin:0;padding-left:20px">${S.bulletins.map(x=>`<li style="margin-bottom:7px"><b>${esc(x.name)}</b>${x.mine?"":" (suggested)"}: ${esc(x.news)}<small>${x.when?"Reported "+local(x.when).replace(/\.$/,"")+". ":""}${x.chance>0?`Treated as ${x.chance}% likely to play a normal match. `:""}${x.link?`<a href="${esc(x.link)}" target="_blank" rel="noopener">Read the source</a>`:""}</small></li>`).join("")}</ul>`:'<p class="soft">No injury, ban or fitness flags in your squad.</p>'}
+${S.watch.length?`<h2 style="margin-top:22px">Price watch</h2><p class="soft">From FPL's own predictor. It is a guide, not a guarantee.</p><ul style="margin:0;padding-left:20px">${S.watch.map(x=>`<li><b>${esc(x.name)}</b> ${x.sure?"expected to":"close to a"} ${x.up?"rise":"fall"}, ${local(x.when)}</li>`).join("")}</ul>`:""}</section>
 <section style="grid-area:pitch"><h2>Your line-up: about ${L.total.toFixed(0)} points</h2>${c||S.chip?'<p class="soft">This is your team after following the advice.</p>':""}
 <div class="pitch" style="color:#fff">${["GKP","DEF","MID","FWD"].map(k=>`<ul>${L.xi.filter(p=>p.pos===k).map(p=>pl(p)).join("")}</ul>`).join("")}</div>
 <div class="bench"><p class="soft">Bench, in order</p><ul>${L.bench.map(p=>pl(p,1)).join("")}</ul></div></section>
@@ -1727,7 +1787,8 @@ const sp=(a,n)=>{const w=a.filter(x=>Math.abs(x[1])>=6).map(x=>`${x[1]>0?"soft":
 $("t-games").innerHTML=`<h2>Gameweek ${W[0]} matches</h2><p class="soft">The big numbers are <span class="t">Expected goals</span>. ${D.odds?`Uses bookmaker odds for ${D.odds} of ${D.matches.length} matches.`:"Bookmaker odds are not out yet, so this uses the model alone. They usually appear on Friday afternoon UK time for weekend games and Tuesday for midweek ones."}</p>
 <div class="games">${D.matches.map(m=>`<div class="game"><div class="s"><b>${m.home}</b><span class="big">${m.hg.toFixed(1)} – ${m.ag.toFixed(1)}</span><b>${m.away}</b></div><small>Clean sheet: ${m.home} ${m.hcs}%, ${m.away} ${m.acs}%</small>${[sp(m.hs,m.home),sp(m.as_,m.away)].filter(Boolean).map(x=>`<small>${x}</small>`).join("")}</div>`).join("")}</div>
 <h2>Team strengths and weaknesses</h2><p class="soft">Compared with an average team, adjusted for who they have played.</p><div class="box"><table><thead><tr><th class="l">Team</th><th>Chances created</th><th>Chances conceded</th><th class="l">Weak and strong spots</th></tr></thead><tbody>${D.table.map(t=>`<tr><td class="l"><b>${t.team}</b></td><td>${sg(t.att)} (${t.ra})</td><td>${sg(t.dfn)} (${t.rd})</td><td class="l">${sp(t.soft,"").replace(/^./,c=>c.toUpperCase())||"–"}</td></tr>`).join("")}</tbody></table></div>
-<h2 class="gap">How it would have done</h2>${T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="box" style="max-width:760px"><table><thead><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr></thead><tbody>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</tbody></table></div><p class="soft" style="margin-top:9px">Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>"}`;
+<h2 class="gap">How it would have done</h2>${T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="box" style="max-width:760px"><table><thead><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr></thead><tbody>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</tbody></table></div><p class="soft" style="margin-top:9px">Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>"}
+<h2 class="gap">Data check</h2><p class="soft">Every source is checked each time the data refreshes. Nothing needs uploading.</p><div class="box" style="max-width:760px"><table><tbody>${D.health.map(x=>`<tr><td class="l"><b>${esc(x[0])}</b><small>${say(x[2])}</small></td><td class="${x[1]==="bad"?"news":x[1]==="ok"?"tag":"soft"}">${{ok:"Good",wait:"Waiting",bad:"Problem"}[x[1]]}</td></tr>`).join("")}</tbody></table></div>`;
 /* tabs */
 const tabs=[["team","My team"],["plan","Plan and chips"],["players","Players"],["games","Matches"]].filter(t=>S||t[0]==="players"||t[0]==="games"),bar=document.querySelector(".tabs");
 bar.innerHTML=tabs.map(([k,t])=>`<button role="tab" id="b-${k}" aria-controls="t-${k}">${t}</button>`).join("");

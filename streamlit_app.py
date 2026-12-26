@@ -3,6 +3,7 @@
 import base64
 import io
 import re
+from datetime import datetime, timezone
 
 import streamlit as st
 from PIL import Image
@@ -61,6 +62,12 @@ def advice(team, notes):
     return fpl.page(result)
 
 
+@st.cache_resource(show_spinner=False)
+def last_good():
+    """The latest working page for each team, kept in case a source goes down."""
+    return {}
+
+
 def team_number(text):
     found = re.search(r"entry/(\d+)", text) or re.fullmatch(r"\s*(\d{1,9})\s*", text)
     return int(found[1]) if found else None
@@ -83,14 +90,14 @@ if "team_text" not in st.session_state:          # a bookmarked link carries the
     st.session_state.team_text = st.query_params.get("team", "")
 team = team_number(st.session_state.team_text)
 
-with st.expander("Change team or add your own news" if team else "Enter your FPL team", expanded=not team):
+with st.expander("Change team or add your own hunches" if team else "Enter your FPL team", expanded=not team):
     with st.form("team", border=False):
         text = st.text_input("Your FPL team ID, or the address of your Points page",
                              key="team_text", placeholder="1234567",
                              help="Sign in on the FPL website and open your Points page. The address looks like "
                                   ".../entry/1234567/event/... and your ID is the number after 'entry'. "
                                   "You can also paste the whole address.")
-        notes = st.text_area("Transfers already made this week, or your own team news (optional)",
+        notes = st.text_area("Transfers already made this week, or your own hunches (optional)",
                              placeholder="Saka > Wirtz\nHaaland = 50\nPalmer +10%", max_chars=1500, height=100,
                              help="One per line. FPL hides this week's transfers until the deadline, so add yours as "
                                   "Out > In. 'Haaland = 50' sets his chance of playing. 'Palmer +10%' nudges him up.")
@@ -106,7 +113,20 @@ if team:
 try:
     with st.spinner("Working it out. This can take up to a minute..." if team
                     else "Loading the player rankings..."):
-        html = advice(team, notes)
+        saved, key = last_good(), (team, notes)
+        try:
+            html = advice(team, notes)
+            saved.pop(key, None)
+            saved[key] = (html, datetime.now(timezone.utc))
+            while len(saved) > 100:
+                saved.pop(next(iter(saved)))
+        except RuntimeError as problem:
+            if key not in saved:
+                raise
+            html, when = saved[key]
+            hours = (datetime.now(timezone.utc) - when).total_seconds() / 3600
+            st.info(f"FPL is not answering right now, which is normal around a deadline. This is your advice "
+                    f"from {'less than an hour' if hours < 1 else f'about {hours:.0f} hours'} ago.")
     theme = "dark" if dark else "light"
     st.iframe(html.replace("<h1>The Backroom</h1>", "")
               .replace('<html lang="en">', f'<html lang="en" data-theme="{theme}">'), height="content")
