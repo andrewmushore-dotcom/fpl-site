@@ -1,12 +1,38 @@
-"""FPL Assistant website. The model itself lives in fpl_assistant.py."""
+"""The Backroom website. The model itself lives in fpl_assistant.py."""
 
+import base64
+import io
 import re
 
 import streamlit as st
+from PIL import Image
 
 import fpl_assistant as fpl
 
-st.set_page_config(page_title="FPL Assistant", page_icon="⚽", layout="wide")
+LOGO = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="13" fill="#16223b"/><path d="M36 51h11l8 13H36z" fill="#ffc93c" opacity=".35"/><path d="M18 11h29v40H18z" fill="#ffc93c"/><path d="M18 11l18 7v41l-18-8z" fill="#fff"/><circle cx="31.5" cy="38" r="2.6" fill="#16223b"/></svg>'''
+ICON = (
+        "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"
+        "AJeA0wzUY3MEAAAAAElFTkSuQmCC")
+
+st.set_page_config(page_title="The Backroom", layout="wide",
+                   page_icon=Image.open(io.BytesIO(base64.b64decode(ICON))))
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -30,43 +56,60 @@ def past_test(gameweeks):
 @st.cache_data(ttl=900, max_entries=60, show_spinner=False)
 def advice(team, notes):
     s = shared_data()
-    return fpl.page(fpl.build(s["data"], s["fixtures"], s["live"], team, s["last"], s["eye"],
-                              odds=s["odds"], test=past_test(max(s["live"], default=0)), typed=notes))
+    result = fpl.build(s["data"], s["fixtures"], s["live"], team, s["last"], s["eye"],
+                       odds=s["odds"], test=past_test(max(s["live"], default=0)), typed=notes)
+    return fpl.page(result)
 
 
-st.title("FPL Assistant")
-st.write("Transfer, captain and chip advice for your Fantasy Premier League team.")
+def team_number(text):
+    found = re.search(r"entry/(\d+)", text) or re.fullmatch(r"\s*(\d{1,9})\s*", text)
+    return int(found[1]) if found else None
+
+
+dark = st.context.theme.type == "dark"
+st.html(f"""<style>
+@import url("https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700&family=Barlow&display=swap");
+.block-container{{padding-top:4.6rem;padding-bottom:2rem;max-width:1240px}}
+{"" if dark else ".stApp,[data-testid=stHeader]{background:#f3f5f9}[data-testid=stExpander] details{background:#fff}"}
+[data-testid=stFormSubmitButton] button{{background:#2456b8;border-color:#2456b8;color:#fff}}
+.brand{{display:flex;align-items:center;gap:14px;color:{"#fff" if dark else "#16223b"}}}
+.brand img{{width:54px;height:54px}}
+.brand b{{display:block;font:700 38px/1 "Barlow Condensed","Arial Narrow",sans-serif}}
+.brand span{{font:400 15px/1.3 Barlow,sans-serif;opacity:.75}}
+</style><div class="brand"><img alt="" src="data:image/svg+xml;base64,{base64.b64encode(LOGO.encode()).decode()}">
+<div><b role="heading" aria-level="1">The Backroom</b><span>Your Fantasy Premier League support staff</span></div></div>""")
 
 if "team_text" not in st.session_state:          # a bookmarked link carries the team ID
     st.session_state.team_text = st.query_params.get("team", "")
+team = team_number(st.session_state.team_text)
 
-with st.form("team"):
-    text = st.text_input("Your FPL team ID, or the address of your Points page",
-                         key="team_text", placeholder="1234567")
-    with st.expander("Where do I find my team ID?"):
-        st.write("Sign in on the FPL website and open your Points page. The address looks like "
-                 "`.../entry/1234567/event/...`. Your ID is the number after `entry`. "
-                 "You can also paste the whole address.")
-    with st.expander("Already made a transfer this week, or have your own team news?"):
-        st.write("FPL hides this week's transfers until the deadline, so add any you have made. "
-                 "You can also set a player's chance of playing, or nudge him up or down by up to 30%.")
-        notes = st.text_area("One per line", placeholder="Saka > Wirtz\nHaaland = 50\nPalmer +10%",
-                             max_chars=1500)
-    st.form_submit_button("Get my advice", type="primary")
+with st.expander("Change team or add your own news" if team else "Enter your FPL team", expanded=not team):
+    with st.form("team", border=False):
+        text = st.text_input("Your FPL team ID, or the address of your Points page",
+                             key="team_text", placeholder="1234567",
+                             help="Sign in on the FPL website and open your Points page. The address looks like "
+                                  ".../entry/1234567/event/... and your ID is the number after 'entry'. "
+                                  "You can also paste the whole address.")
+        notes = st.text_area("Transfers already made this week, or your own team news (optional)",
+                             placeholder="Saka > Wirtz\nHaaland = 50\nPalmer +10%", max_chars=1500, height=100,
+                             help="One per line. FPL hides this week's transfers until the deadline, so add yours as "
+                                  "Out > In. 'Haaland = 50' sets his chance of playing. 'Palmer +10%' nudges him up.")
+        st.form_submit_button("Get my advice", type="primary")
+    if team:
+        st.caption("Bookmark this page and it will remember your team.")
 
-found = re.search(r"entry/(\d+)", text) or re.fullmatch(r"\s*(\d{1,9})\s*", text)
-if text.strip() and not found:
+if text.strip() and not team:
     st.warning("That doesn't look like a team ID. It should be just a number, such as 1234567.")
-team = int(found[1]) if found else None
 if team:
     st.query_params["team"] = str(team)
-    st.caption("Bookmark this page now and it will remember your team.")
 
 try:
     with st.spinner("Working it out. This can take up to a minute..." if team
                     else "Loading the player rankings..."):
         html = advice(team, notes)
-    st.iframe(html.replace("<h1>FPL Assistant</h1>", ""), height="content")
+    theme = "dark" if dark else "light"
+    st.iframe(html.replace("<h1>The Backroom</h1>", "")
+              .replace('<html lang="en">', f'<html lang="en" data-theme="{theme}">'), height="content")
 except fpl.NotFound:
     st.error("FPL has no team with that ID. Please check the number.")
 except RuntimeError as problem:
