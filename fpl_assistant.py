@@ -1576,7 +1576,7 @@ if(D.playing)note(`Gameweek ${D.playing} is still being played. Its results are 
 if(D.problems.length)note(`Could not use these lines from your notes: ${D.problems.map(esc).join("; ")}`);
 /* summary */
 const end=new Date(D.deadline),when=end.toLocaleString([],{weekday:"short",day:"numeric",month:"short",hour:"numeric",minute:"2-digit"});
-function left(){const m=Math.floor((end-Date.now())/6e4);return m<=0?"Passed":m<60?`${m} min`:m<2880?`${Math.floor(m/60)}h ${m%60}m`:`${Math.floor(m/1440)} days ${Math.floor(m%1440/60)}h`}
+function left(){const m=Math.floor((end-Date.now())/6e4);return m<=0?"Passed":m<60?`${m} min`:m<1440?`${Math.floor(m/60)} hr ${m%60} min`:(d=>(d===1?"1 day":d+" days")+(m%1440>=60?` ${Math.floor(m%1440/60)} hr`:""))(Math.floor(m/1440))}
 const dead=`<div><span>Gameweek ${W[0]} deadline</span><div class="big" id="left">${left()}</div><span>${when}, your time</span></div>`;
 setInterval(()=>{$("left").textContent=left()},3e4);
 if(S){const c=S.choice,C=S.lineup.captains[0],title=[S.chip?`Play your ${S.chip}`:"",c?`${and(c.outs)} out, ${and(c.ins)} in`:S.chip?"":"Save your transfer"].filter(Boolean).join("<br>");
