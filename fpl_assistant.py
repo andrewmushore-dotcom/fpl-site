@@ -1449,6 +1449,137 @@ def explain(sq, plan, best, singles, chips, weekly, weeks, pos, players, names, 
 
 # -------------------------------- run ---------------------------------
 
+PAST = {}                            # predictions for past gameweeks are the same for every visitor
+REPORT_WEEKS = 6
+
+
+def past_view(data, fixtures, live, last, gw):
+    """What the app would have expected before the deadline of a past gameweek, using that week's
+    injuries and prices. Bookmaker odds are not kept, so they are left out."""
+    key = (gw, len(live), data["events"][0]["deadline_time"])
+    if key in PAST:
+        return PAST[key]
+    year = int(data["events"][0]["deadline_time"][:4])
+    saved = HERE / "fpl_cache" / f"{year}_status_gw{gw - 1}.json"
+    try:
+        snap = json.loads(saved.read_text())
+    except (OSError, ValueError):
+        text = fetch_text("https://raw.githubusercontent.com/olbauday/FPL-Core-Insights/main/data/"
+                          f"{year}-{year + 1}/By%20Tournament/Premier%20League/GW{gw - 1}/playerstats.csv")
+        snap = {str(int(num(x["id"]))): [x["status"], x["chance_of_playing_next_round"], x["news"], num(x["now_cost"])]
+                for x in csv.DictReader(io.StringIO(text))}
+        if len(snap) < 300:
+            raise RuntimeError(f"No player status for gameweek {gw - 1}.")
+        saved.parent.mkdir(exist_ok=True)
+        saved.write_text(json.dumps(snap))
+    elements = []
+    for p in data["elements"]:
+        if str(p["id"]) in snap:
+            status, odds, news, cost = snap[str(p["id"])]
+            elements.append(dict(p, status=status, news=news, now_cost=round(10 * cost),
+                                 chance_of_playing_next_round=num(odds) if odds not in ("", None) else None))
+    ends = {e["id"]: datetime.fromisoformat(e["deadline_time"].replace("Z", "+00:00")) for e in data["events"]}
+    weeks = [w for w in range(gw, gw + WEEKS_AHEAD) if w in ends]
+    model = Model(dict(data, elements=elements), fixtures, live, gw, last)
+    weekly = [{} for _ in weeks]
+    for i, p in model.players.items():
+        ok = [0] * len(weeks) if p["status"] == "u" else chances(p, [ends[w] for w in weeks], ends[gw])
+        for k, w in enumerate(weeks):
+            weekly[k][i] = max(0, model.week_points(i, w) * ok[k])
+    PAST[key] = model.players, weekly
+    return PAST[key]
+
+
+def real_score(xi, bench, captains, week, pos):
+    """Points a team really scored, with automatic substitutes: (total, {player: points counted})."""
+    played = lambda i: week.get(i, {}).get("minutes", 0) > 0
+    team, spare = list(xi), [b for b in bench if played(b)]
+    for i in xi:
+        if played(i):
+            continue
+        for b in spare:
+            new = [b if x == i else x for x in team]
+            shape = {k: sum(pos[x] == k for x in new) for k in POS}
+            if shape[1] == 1 and shape[2] >= 3 and shape[3] >= 2 and shape[4] >= 1:
+                team = new
+                spare.remove(b)
+                break
+    got = {i: week.get(i, {}).get("total_points", 0) for i in team if played(i)}
+    lead = next((c for c in captains if played(c)), None)
+    if lead in got:
+        got[lead] *= 2
+    return sum(got.values()), got
+
+
+def report_card(tid, data, fixtures, live, last):
+    """The app's advice for recent gameweeks replayed from the squad you had, against what you scored."""
+    history, transfers = download(f"entry/{tid}/history/"), download(f"entry/{tid}/transfers/")
+    mine = {h["event"]: h for h in history["current"]}
+    used = {c["event"]: c["name"] for c in history["chips"]}
+    average = {e["id"]: e.get("average_entry_score") for e in data["events"]}
+    now = {p["id"]: p for p in data["elements"]}
+    pos, names = {i: p["element_type"] for i, p in now.items()}, {i: p["web_name"] for i, p in now.items()}
+    points = lambda i, w: live[w].get(i, {}).get("total_points", 0)
+    ready = [g for g in sorted(live) if g >= 6 and g in mine and g - 1 in mine][-REPORT_WEEKS:]
+    out, detail = [], None
+    for gw in ready:
+        source = gw - 1
+        while used.get(source) == "freehit" and source > 1:      # free hit squads vanish
+            source -= 1
+        try:
+            players, weekly = past_view(data, fixtures, live, last, gw)
+            before = [x["element"] for x in download(f"entry/{tid}/event/{source}/picks/")["picks"]]
+        except (NotFound, RuntimeError, OSError):
+            continue
+        if any(i not in players for i in before) or len(before) != 15:
+            continue
+        ft = 1
+        for h in sorted(mine)[1:]:
+            if h < gw and used.get(h) not in ("wildcard", "freehit"):
+                ft = min(5, max(0, ft - mine[h]["event_transfers"]) + 1)
+        paid = {t["element_in"]: t["element_in_cost"] for t in sorted(transfers, key=lambda t: t["time"])
+                if t["event"] < gw and used.get(t["event"]) != "freehit"}
+
+        def sell(i):
+            price = players[i]["now_cost"]
+            gain = price - paid.get(i, now[i]["now_cost"] - (now[i].get("cost_change_start") or 0))
+            return price - gain + gain // 2 if gain > 0 else price
+        sq = dict(ids=before, bank=mine[source]["bank"], selling={i: sell(i) for i in before}, ft=ft)
+        best = suggest_transfers(sq, players, weekly, pos)[0] or dict(outs=[], ins=[], hit=0)
+        ids = [i for i in before if i not in best["outs"]] + best["ins"]
+        guess, xi, caps, bench = best_team(ids, weekly[0], pos)
+        site, got = real_score(xi, bench, caps, live[gw], pos)
+        _, xi0, caps0, bench0 = best_team(before, weekly[0], pos)
+        still = real_score(xi0, bench0, caps0, live[gw], pos)[0]
+        you = mine[gw]["points"] - mine[gw]["event_transfers_cost"]
+        out.append(dict(gw=gw, you=you, site=site - best["hit"], still=still, average=average.get(gw),
+                        chip=CHIP_NAMES.get(used.get(gw), used.get(gw)), hit=best["hit"],
+                        guess=round(guess + weekly[0][caps[0]] - best["hit"], 1),
+                        outs=[names[i] for i in best["outs"]], ins=[names[i] for i in best["ins"]],
+                        captain=names[caps[0]], captain_points=points(caps[0], gw),
+                        since=sum(points(b, w) - points(a, w) for a, b in zip(sorted(best["outs"], key=pos.get),
+                                                                             sorted(best["ins"], key=pos.get))
+                                  for w in live if w >= gw) - best["hit"]))
+        if gw == ready[-1]:
+            try:
+                week = download(f"entry/{tid}/event/{gw}/picks/")
+            except (NotFound, RuntimeError):
+                continue
+            times = {x["element"]: x["multiplier"] for x in week["picks"]}
+            if sum(m * points(i, gw) for i, m in times.items()) != mine[gw]["points"]:
+                for x in week.get("automatic_subs", []):
+                    times[x["element_out"]], times[x["element_in"]] = 0, 1
+            own = {i: m * points(i, gw) for i, m in times.items() if m}
+            if sum(own.values()) == mine[gw]["points"]:          # only explain a score that adds up
+                rows = [[names[i], own.get(i), got.get(i)] for i in {*own, *got} if own.get(i, 0) != got.get(i, 0)]
+                if best["hit"] != mine[gw]["event_transfers_cost"]:
+                    rows.append(["Transfer hits", -mine[gw]["event_transfers_cost"], -best["hit"]])
+                rows.sort(key=lambda x: -abs((x[2] or 0) - (x[1] or 0)))
+                lead = next((x["element"] for x in week["picks"] if x["is_captain"]), None)
+                detail = dict(gw=gw, rows=rows, captain=names.get(lead), captain_points=points(lead, gw) if lead else 0)
+    return dict(weeks=out, detail=detail) if out else None
+
+
 def check_sources(data, fixtures, live, last, eye, odds, gw):
     """Check every source on every visit. Returns [name, status, text]; status is ok, wait or bad."""
     out = []
@@ -1631,6 +1762,11 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                            for k, x in enumerate(plan["steps"])],
                      plan_gain=round(plan["total"] - plan["still"], 1),
                      chips=compare, why=why, watch=watch, bulletins=bulletins)
+        try:
+            squad["report"] = report_card(tid, data, fixtures, live, last)
+        except Exception as problem:     # looking back must never stop this week's advice
+            print("  (No report card:", type(problem).__name__, f"{problem})")
+            squad["report"] = None
     kinds = {2: "defenders", 3: "midfielders", 4: "forwards"}
 
     def soft_spots(team):
@@ -1742,7 +1878,7 @@ th button{all:unset;cursor:pointer}th[aria-sort]{color:var(--ink);font-weight:60
 .weeks{list-style:none;margin:14px 0 34px;padding:0}.weeks li{display:grid;grid-template-columns:62px minmax(0,1fr) auto;gap:4px 14px;padding:13px 16px}
 .weeks li+li{border-top:1px solid var(--line)}.weeks .big{font-size:24px;line-height:1.1}.weeks li:first-child{box-shadow:inset 4px 0 var(--accent)}
 .weeks .r{text-align:right}details summary{cursor:pointer;color:var(--accent);font-size:14px}
-.chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:18px 24px}.chips{align-items:start}.chip{padding:14px 16px}.chip p{margin:0 0 9px}.chip .top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:18px;margin-bottom:4px}.chip .top span{font-size:16px}.vs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:6px 0}.vs span{display:block;font-size:14px;color:var(--soft)}.vs .big{font-size:26px;line-height:1.15;color:var(--ink)}.chip table{margin:6px 0 8px}.chip td,.chip th{padding:6px 5px}.chip details{margin-top:4px}
+.chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:18px 24px}.chips{align-items:start}.chip{padding:14px 16px}.chip p{margin:0 0 9px}.chip .top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:18px;margin-bottom:4px}.chip .top span{font-size:16px}.vs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:6px 0}.vs span{display:block;font-size:14px;color:var(--soft)}.vs.four{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}.vs .big{font-size:26px;line-height:1.15;color:var(--ink)}.chip table{margin:6px 0 8px}.chip td,.chip th{padding:6px 5px}.chip details{margin-top:4px}
 .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:12px 0 14px}label{display:grid;gap:3px;font-size:14px;color:var(--soft)}
 select,input{font:inherit;font-size:16px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 9px;height:40px;width:100%;min-width:0}
 .row{cursor:pointer}.row td:first-child{padding-right:0;color:var(--soft);width:34px}.row:hover td,.row[aria-expanded=true] td{background:color-mix(in srgb,var(--accent) 7%,transparent)}
@@ -1758,7 +1894,7 @@ main{padding:14px 12px 40px}.pl svg{width:38px;height:35px}.pl b{font-size:12px}
 </style></head><body><main><h1>The Backroom</h1>
 <div id="notes"></div><div id="band"></div>
 <div class="tabs" role="tablist" aria-label="Sections"></div>
-<div id="t-team" role="tabpanel"></div><div id="t-plan" role="tabpanel"></div>
+<div id="t-team" role="tabpanel"></div><div id="t-plan" role="tabpanel"></div><div id="t-report" role="tabpanel"></div>
 <div id="t-players" role="tabpanel"><h2>Player rankings</h2><p class="soft">Tap or click a player for more detail.</p><div class="controls">
 <label>Position<select id="pos"><option value="">All</option><option value="GKP">Goalkeepers</option><option value="DEF">Defenders</option><option value="MID">Midfielders</option><option value="FWD">Forwards</option></select></label>
 <label>Look ahead<select id="span"></select></label><label>Sort by<select id="sort"></select></label>
@@ -1792,6 +1928,7 @@ const TIPS={
 "Cost":"Free uses your free transfers. -4 or more is the points hit you pay.",
 "Team news":"FPL's own injury and ban reports, updated by the game after press conferences. Its percentages have proved too hopeful, so they are marked down here.",
 "Price watch":"Players in your team who may drop in price before the deadline, and suggested signings who may rise. Prices change at midnight UK time.",
+"Expected":"What the app expected its own team to score, before the matches were played.","Average manager":"The average score of every manager in the game that week.","Transfers since":"Points the players brought in have scored since then, minus those of the players sent out and any hit. Transfers are chosen to pay off over several weeks.",
 "Bank after":"Money left once the move is made.",
 "Move":"The player going out, then the player coming in.",
 "Free transfers":"How many you would have at the start of that gameweek.",
@@ -1855,6 +1992,17 @@ const act=x=>[x.chip?`<b>Play your ${x.chip}</b>`:"",x.ins.length&&x.chip!=="Wil
 $("t-plan").innerHTML=`<h2>Your next ${W.length} gameweeks</h2><p>Following this is worth about ${S.plan_gain.toFixed(0)} points more than making no changes. Only act on this week's line: the rest will change with injuries and form.</p>
 <ol class="weeks box">${S.plan.map(x=>`<li><div><small>GW</small><span class="big">${x.gw}</span></div><div>${act(x)}<small>Captain ${esc(x.captain)}. ${x.ft} free transfer${x.ft===1?"":"s"}, £${x.bank.toFixed(1)}m left after.</small>${x.squad.length?`<details><summary>See the full squad</summary><small>${x.squad.map(esc).join(", ")}</small></details>`:""}</div><div class="r"><small class="t">Est. points</small><span class="big">${x.pts.toFixed(0)}</span></div></li>`).join("")}</ol>
 <h2>Chips you have left</h2><p>Each one is compared with your best team without it.</p><div class="chips">${S.chips.length?S.chips.map(c=>chipCard(c,c.now)).join(""):"<p>None available right now.</p>"}</div>`}
+/* report card */
+if(S){const R=S.report,sg=x=>(x>0?"+":"")+x,gap=x=>x===0?"the same as you":`${Math.abs(x)} point${Math.abs(x)===1?"":"s"} ${x>0?"more":"fewer"} than you`;
+if(!R)$("t-report").innerHTML="<h2>Report card</h2><p>There is not enough history to mark yet, or the data for past gameweeks could not be loaded.</p>";
+else{const w=R.weeks[R.weeks.length-1],d=R.detail&&R.detail.gw===w.gw?R.detail:null,ok=R.weeks.filter(x=>!x.chip),n=ok.length,av=k=>ok.reduce((a,x)=>a+x[k],0)/n,mv=x=>x.ins.length?`${and(x.outs)} out, <b>${and(x.ins)}</b> in`:"No transfer",df=n?av("site")-av("you"):0,dn=n?av("site")-av("still"):0;
+$("t-report").innerHTML=`<h2>Gameweek ${w.gw} report card</h2><p>${w.chip?`You played your ${esc(w.chip)}, so this week is not a fair comparison. `:""}Following The Backroom would have scored <b>${w.site}</b>, ${gap(w.site-w.you)}. It expected about ${w.guess.toFixed(0)}.</p>
+<div class="box chip"><div class="vs four"><div><span>You scored</span><span class="big">${w.you}</span></div><div><span>The Backroom's advice</span><span class="big">${w.site}</span></div><div><span>Its line-up, no transfers</span><span class="big">${w.still}</span></div>${w.average?`<div><span>Average manager</span><span class="big">${w.average}</span></div>`:""}</div></div>
+<ul style="margin:14px 0 0;padding-left:20px"><li><b>Its transfers:</b> ${mv(w)}${w.hit?` (${w.hit}-point hit)`:""}.${w.ins.length?` Worth ${sg(w.since)} points${w.hit?" after the hit":""} so far.`:""}</li><li><b>Its captain:</b> ${esc(w.captain)}, who scored ${w.captain_points} before doubling.${d&&d.captain?` ${d.captain===w.captain?"You picked him too.":`Yours was ${esc(d.captain)}, who scored ${d.captain_points}.`}`:""}</li></ul>
+${d&&d.rows.length?`<h2 class="gap">Where the difference came from</h2><p class="soft">Points that counted, with captains doubled and substitutes included. Players who scored the same for both teams are left out.</p><div class="box"><table><thead><tr><th class="l">Player</th><th>Your team</th><th>The Backroom</th><th>Difference</th></tr></thead><tbody>${d.rows.map(x=>`<tr><td class="l">${esc(x[0])}</td><td>${x[1]===null?"-":x[1]}</td><td>${x[2]===null?"-":x[2]}</td><td class="num">${sg((x[2]||0)-(x[1]||0))}</td></tr>`).join("")}</tbody></table></div>`:""}
+<h2 class="gap">Recent gameweeks</h2>${n?`<p>Over ${n} gameweek${n===1?"":"s"}${n<R.weeks.length?" without a chip":""}, you averaged <b>${av("you").toFixed(1)}</b> and the advice averaged <b>${av("site").toFixed(1)}</b>. ${Math.abs(df)<1?"There is nothing in it.":df>0?`The advice was ${df.toFixed(1)} a week better.`:`You did ${(-df).toFixed(1)} a week better by yourself.`} ${Math.abs(dn)<.5?"Its transfers made little difference to those scores.":`Its transfers ${dn>0?"added":"cost"} about ${Math.abs(dn).toFixed(1)} a week straight away.`} A few gameweeks is a small sample, and luck plays a big part.</p>`:""}
+<div class="box"><table><thead><tr><th>GW</th><th>You</th><th>The Backroom</th><th>Expected</th><th class="wide">Average manager</th><th class="l wide">Its advice</th><th class="wide">Transfers since</th></tr></thead><tbody>${R.weeks.slice().reverse().map(x=>`<tr><td>${x.gw}</td><td>${x.you}${x.chip?`<small>${esc(x.chip)}</small>`:""}</td><td class="num">${x.site}</td><td>${x.guess.toFixed(0)}</td><td class="wide">${x.average||"-"}</td><td class="l wide">${mv(x)}<small>Captain ${esc(x.captain)} (${x.captain_points})</small></td><td class="wide">${x.ins.length?sg(x.since):"-"}</td></tr>`).join("")}</tbody></table></div>
+<p class="soft" style="margin-top:12px">This is a replay using today's version of the app. Each week starts from the squad you really had, with only the injuries, prices and form known before that deadline. It leaves out bookmaker odds, your own hunches and chips, so it may differ from what you saw at the time.</p>`}}
 /* players */
 W.forEach((w,i)=>$("span").add(new Option(i?`Next ${i+1} gameweeks`:`Gameweek ${w} only`,i+1)));$("span").value=W.length;
 const cols=[["name","Player","l"],["price","Price"],["total","Est. points"],["next","Next week"],["haul","10+ chance","wide"],["eye","Eye test","wide"],["owned","Owned %","wide"],[null,"Fixtures","l wide"]];
@@ -1883,9 +2031,9 @@ $("t-games").innerHTML=`<h2>Gameweek ${W[0]} matches</h2><p class="soft">The big
 <h2 class="gap">How it would have done</h2>${T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="box" style="max-width:760px"><table><thead><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr></thead><tbody>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</tbody></table></div><p class="soft" style="margin-top:9px">Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>"}
 <h2 class="gap">Data check</h2><p class="soft">Every source is checked each time the data refreshes. Nothing needs uploading.</p><div class="box" style="max-width:760px"><table><tbody>${D.health.map(x=>`<tr><td class="l"><b>${esc(x[0])}</b><small>${say(x[2])}</small></td><td class="${x[1]==="bad"?"news":x[1]==="ok"?"tag":"soft"}">${{ok:"Good",wait:"Waiting",bad:"Problem"}[x[1]]}</td></tr>`).join("")}</tbody></table></div>`;
 /* tabs */
-const tabs=[["team","My team"],["plan","Plan and chips"],["players","Players"],["games","Matches"]].filter(t=>S||t[0]==="players"||t[0]==="games"),bar=document.querySelector(".tabs");
+const tabs=[["team","My team"],["plan","Plan and chips"],["report","Report card"],["players","Players"],["games","Matches"]].filter(t=>S||t[0]==="players"||t[0]==="games"),bar=document.querySelector(".tabs");
 bar.innerHTML=tabs.map(([k,t])=>`<button role="tab" id="b-${k}" aria-controls="t-${k}">${t}</button>`).join("");
-function go(k){["team","plan","players","games"].forEach(x=>{$("t-"+x).hidden=x!==k;const b=$("b-"+x);if(b){b.setAttribute("aria-selected",x===k);b.tabIndex=x===k?0:-1}});hideTip()}
+function go(k){["team","plan","report","players","games"].forEach(x=>{$("t-"+x).hidden=x!==k;const b=$("b-"+x);if(b){b.setAttribute("aria-selected",x===k);b.tabIndex=x===k?0:-1}});hideTip()}
 bar.onclick=e=>{const b=e.target.closest("button");if(b)go(b.id.slice(2))};
 bar.onkeydown=e=>{const d={ArrowRight:1,ArrowLeft:-1}[e.key];if(!d)return;const i=tabs.findIndex(t=>"b-"+t[0]===document.activeElement.id),t=tabs[(i+d+tabs.length)%tabs.length][0];go(t);$("b-"+t).focus()};
 tabs.forEach(([k])=>$("t-"+k).setAttribute("aria-labelledby","b-"+k));go(tabs[0][0]);tips(document);
