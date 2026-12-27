@@ -1709,10 +1709,15 @@ def live_now(setup, week):
     seen = {i: expected[i] for i in expected if i in info and state(i) == "done" and mine.get(info[i][1])}
     actual = lambda i: points.get(i, (0, 0))[1]
     best = sorted(seen, key=lambda i: -seen[i])[:20]
-    card = lambda i: [info[i][0], teams[info[i][1]], actual(i), round(seen[i], 1)]
+    # Points already scored count as a surprise at once, but a let-down has to wait for full time.
+    active = {i: expected[i] for i in expected if i in info and state(i) != "waiting" and mine.get(info[i][1])}
+
+    def card(i):
+        note = "Playing now" if state(i) == "playing" else "" if points.get(i, (0, 0))[0] else "Did not play"
+        return [info[i][0], teams[info[i][1]], actual(i), round(expected[i], 1), note]
     summary["top"] = [len(best), round(sum(map(actual, best)) / len(best), 1),
                       round(sum(seen[i] for i in best) / len(best), 1)] if len(best) >= 10 else None
-    summary["over"] = [card(i) for i in sorted(seen, key=lambda i: seen[i] - actual(i))[:5]] if done else []
+    summary["over"] = [card(i) for i in sorted(active, key=lambda i: active[i] - actual(i))[:5] if actual(i) > active[i] + 2]
     summary["under"] = [card(i) for i in sorted(seen, key=lambda i: actual(i) - seen[i])[:5]] if done else []
     team = setup["team"]
     return dict(gw=setup["gw"], at=week["at"], ended=ended, games=games, summary=summary, chip=team and team["chip"],
@@ -2153,7 +2158,7 @@ ${Y?`<div class="box chip"><div class="vs live">${box(Y,"Your team")}${B?box(B,"
 <h2 class="gap">How the predictions are doing</h2>${q.games?`<div class="box chip"><div class="vs live"><div><span>Goals in ${q.games} finished match${q.games===1?"":"es"}</span><span class="big">${q.goals}</span><small>${q.goals_exp.toFixed(1)} expected</small></div><div><span>Clean sheets</span><span class="big">${q.sheets}</span><small>${q.sheets_exp.toFixed(1)} expected</small></div>${q.top?`<div><span>Average of its top ${q.top[0]} players</span><span class="big">${q.top[1].toFixed(1)}</span><small>${q.top[2].toFixed(1)} expected</small></div>`:""}</div></div>`:"<p>No match has finished yet.</p>"}
 <h2 class="gap">Matches</h2><p class="soft">Expected goals are averages, so one match can easily differ. The totals above are the fairer test.</p><div class="games">${N.games.map(m=>`<div class="game"><div class="s"><b>${m.home}</b><span class="big">${m.state==="waiting"?"v":`${m.hs} – ${m.as_}`}</span><b>${m.away}</b></div><small class="${m.state==="playing"?"tag":""}">${m.state==="done"?"Full time":m.state==="playing"?`Playing, ${m.minutes} min`:local(m.when)}</small>${m.hg?`<small>Expected goals: ${m.hg.toFixed(1)} – ${m.ag.toFixed(1)}</small><small>Clean sheet chance: ${m.home} ${m.hcs}%${m.state!=="waiting"&&m.as_===0?m.state==="done"?" (kept)":" (still on)":""}, ${m.away} ${m.acs}%${m.state!=="waiting"&&m.hs===0?m.state==="done"?" (kept)":" (still on)":""}</small>`:""}</div>`).join("")}</div>
 ${Y?`<div class="pair">${side(Y,"Your team","The team you picked.")}${B?side(B,"The Backroom's pick","The line-up it would have chosen from your squad."):""}</div>`:""}
-${q.over.length?`<div class="pair gap">${[["Biggest surprises",q.over],["Biggest let-downs",q.under]].map(([h,l])=>`<section><h2>${h}</h2><div class="box"><table><thead><tr><th class="l">Player</th><th data-k="Live points">Points</th><th data-k="Live expected">Expected</th></tr></thead><tbody>${l.map(p=>`<tr><td class="l"><b>${esc(p[0])}</b><small>${p[1]}</small></td><td class="num">${p[2]}</td><td>${p[3].toFixed(1)}</td></tr>`).join("")}</tbody></table></div></section>`).join("")}</div>`:""}
+${q.over.length||q.under.length?`<div class="pair gap">${[["Biggest surprises",q.over],["Biggest let-downs",q.under]].filter(x=>x[1].length).map(([h,l])=>`<section><h2>${h}</h2><div class="box"><table><thead><tr><th class="l">Player</th><th data-k="Live points">Points</th><th data-k="Live expected">Expected</th></tr></thead><tbody>${l.map(p=>`<tr><td class="l"><b>${esc(p[0])}</b><small>${p[1]}${p[4]?`, <span class="${p[4]==="Playing now"?"tag":""}">${p[4].toLowerCase()}</span>`:""}</small></td><td class="num">${p[2]}</td><td>${p[3].toFixed(1)}</td></tr>`).join("")}</tbody></table></div></section>`).join("")}</div>`:""}
 <p class="soft" style="margin-top:14px">The predictions were worked out again using only the injuries, prices and form known before the deadline. They leave out bookmaker odds, chips and your own hunches, so they may differ from what you saw then.</p>`}
 /* players */
 W.forEach((w,i)=>$("span").add(new Option(i?`Next ${i+1} gameweeks`:`Gameweek ${w} only`,i+1)));$("span").value=W.length;
