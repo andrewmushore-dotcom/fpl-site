@@ -1130,40 +1130,128 @@ def open_chips(sq, data, gw):
                         for g, n in sq["used"].items())]
 
 
-def chip_advice(sq, data, weeks, weekly, pos, names, games_count):
-    out = []
-    for c in data.get("chips", []):
-        if c["stop_event"] < weeks[0]:
+def compare_chips(sq, players, weekly, weeks, pos, names, chips, plan, normal, hit):
+    """Each playable chip against your best week without it, player by player.
+    `normal` is your squad after the suggested transfers and `hit` is what they cost."""
+    out, planned = [], {}
+    for k, x in enumerate(plan["steps"]):
+        if x["chip"]:
+            planned.setdefault(x["chip"], k)
+
+    def total(ids, k):
+        return best_team(ids, weekly[k], pos)[0] + weekly[k][best_team(ids, weekly[k], pos)[2][0]]
+
+    def swaps(old, new, worth):
+        """Players only in the old list beside players only in the new one."""
+        side = [sorted((i for i in a if i not in b), key=lambda i: (pos[i], -worth[i])) for a, b in ((old, new), (new, old))]
+        return [[names[a], round(worth[a], 1), names[b], round(worth[b], 1)] for a, b in zip(*side)]
+    for c in chips:
+        name = c["name"]
+        open_ = [k for k, w in enumerate(weeks) if c["start_event"] <= w <= c["stop_event"]]
+        if not open_ or open_[0]:
             continue
-        if any(n == c["name"] and c["start_event"] <= g <= c["stop_event"]
-               for g, n in sq["used"].items()):
-            continue
-        open_ = [i for i, w in enumerate(weeks) if c["start_event"] <= w <= c["stop_event"]]
-        if not open_ or c["start_event"] > weeks[0]:
-            continue
-        left = c["stop_event"] - weeks[0] + 1
-        text = ""
-        if c["name"] in ("bboost", "3xc"):
-            vals = []
-            for i in open_:
-                _, xi, cap, bench = best_team(sq["ids"], weekly[i], pos)
-                gain = sum(weekly[i][b] for b in bench) if c["name"] == "bboost" else weekly[i][cap[0]]
-                vals.append((gain, i, cap[0]))
-            gain, i, who = max(vals)
-            text = f"Best in gameweek {weeks[i]}: about {gain:.1f} extra points"
-            text += f" on {names[who]}." if c["name"] == "3xc" else " from your current bench."
-            if left > len(weeks):
-                text += " Double gameweeks that are not scheduled yet could beat this."
-        elif c["name"] == "freehit":
-            blanks = [(sum(1 for x in sq["ids"] if games_count(x, weeks[i]) == 0), i) for i in open_]
-            n, i = max(blanks)
-            text = (f"{n} of your players have no match in gameweek {weeks[i]}, so look there."
-                    if n >= 4 else "No big blank week for your squad yet.")
-        elif c["name"] == "wildcard":
-            text = "Worth it if you want four or more changes. Compare your squad with the rankings."
-        out.append(dict(name=CHIP_NAMES.get(c["name"], c["name"]), text=text,
-                        expires=c["stop_event"], left=left))
-    return sorted(out, key=lambda x: x["left"])
+        last, now = c["stop_event"] <= weeks[-1], planned.get(name) == 0
+        own = {k: normal for k in open_}
+        if planned.get(name) and name in ("bboost", "3xc"):      # judge it on the team you would have by then
+            own[planned[name]] = plan["steps"][planned[name]]["ids"]
+        base = {k: total(own[k], k) - (hit if not k else 0) for k in open_}
+        item = dict(name=CHIP_NAMES[name], now=now, rows=[], notes=[], same=[], span=1)
+        if name == "wildcard":
+            new = plan["fresh"][0]
+            worth = sq["bank"] + sum(sq["selling"][i] for i in sq["ids"])
+            sell = {i: sq["selling"].get(i, players[i]["now_cost"]) for i in new}
+            rebuilt = dict(ids=list(new), selling=sell, bank=max(0, worth - sum(sell.values())), ft=max(0, sq["ft"] - 1))
+            move = (tuple(i for i in sq["ids"] if i not in normal), tuple(i for i in normal if i not in sq["ids"]))
+            without = plan_ahead(sq, players, weekly, weeks, pos, [], move)["total"]
+            with_ = plan_ahead(rebuilt, players, weekly, weeks, pos, [])["total"]
+            times, focus, item["span"] = {0: with_ - without}, 0, len(weeks)
+            points = {i: sum(w[i] for w in weekly) for i in weekly[0]}
+            item["rows"] = swaps(sq["ids"], new, points)
+            item["same"] = [names[i] for i in new if i in sq["ids"]]
+        else:
+            if name == "freehit":
+                times = {k: total(plan["onceoff"][k], k) - base[k] for k in open_}
+            elif name == "bboost":
+                times = {k: sum(weekly[k][b] for b in best_team(own[k], weekly[k], pos)[3]) for k in open_}
+            else:
+                times = {k: weekly[k][best_team(own[k], weekly[k], pos)[2][0]] for k in open_}
+            focus = planned.get(name, max(times, key=times.get))
+            focus = focus if focus in times else max(times, key=times.get)
+            without, with_ = base[focus], base[focus] + times[focus]
+            _, xi, cap, bench = best_team(own[focus], weekly[focus], pos)
+            if name == "freehit":
+                new = plan["onceoff"][focus]
+                _, xi2, cap2, _ = best_team(new, weekly[focus], pos)
+                item["rows"] = swaps(xi, xi2, weekly[focus])
+                item["same"] = [names[i] for i in xi2 if i in xi]
+                a, b = cap[0], cap2[0]
+                if a != b:
+                    item["rows"].append([f"{names[a]} (captain bonus)", round(weekly[focus][a], 1),
+                                         f"{names[b]} (captain bonus)", round(weekly[focus][b], 1)])
+                if hit and not focus:
+                    item["rows"].append([f"{hit}-point hit", -hit, "No hit", 0])
+            elif name == "bboost":
+                item["rows"] = [["", 0, names[b], round(weekly[focus][b], 1)] for b in bench]
+            else:
+                item["rows"] = [[f"{names[cap[0]]}, doubled", round(2 * weekly[focus][cap[0]], 1),
+                                 f"{names[cap[0]]}, tripled", round(3 * weekly[focus][cap[0]], 1)]]
+        gain = times[focus]
+        if name in ("wildcard", "freehit"):
+            n = sum(i not in sq["ids"] for i in new)
+            cost = 4 * max(0, n - sq["ft"])
+            text = f"{n} change{'' if n == 1 else 's'} to your squad of 15"
+            text += f", {sum(i not in sq['ids'] for i in xi2)} of them in the starting line-up. " if name == "freehit" else ". "
+            text += (f"With {sq['ft']} free transfer{'' if sq['ft'] == 1 else 's'}, making them all yourself this week would cost "
+                     f"{cost} points in hits." if cost else "Your free transfers cover them all, so you could make them without a chip.")
+            item["notes"].append(text)
+            if name == "freehit" and sq["ft"] and not focus:
+                a, b, m = suggest_transfers(sq, players, [weekly[0]], pos)
+                free = max([x["gain"] for x in [a] + b + m if x and not x["hit"]], default=0)
+                most = total(new, 0) - total(sq["ids"], 0)
+                if most > 0.5:
+                    item["notes"].append(
+                        f"Free transfers aimed only at this week could gain about {max(0, free):.0f} of the {most:.0f} points "
+                        "the Free Hit adds to your squad as it is now"
+                        + (", so they do most of the job." if free >= 0.6 * most else "."))
+        later = {k: v for k, v in times.items() if k != focus}
+        rival = max(later, key=later.get) if later else None
+        save = CHIP_SAVE_VALUE[name]
+        good = f"about {save} points, the least the app would want before giving up a chance to use it later"
+        if now:
+            if rival is not None and later[rival] > gain - 0.5:
+                item["verdict"] = "Close call on timing"
+                item["reason"] = f"Gameweek {weeks[rival]} is worth about the same, so either week is fine."
+            elif last and gain < 3:
+                item["verdict"] = "Play it, for a small gain"
+                item["reason"] = f"It expires after gameweek {c['stop_event']}, so a small gain beats none."
+            elif last:
+                item["verdict"] = "Worth playing this week"
+                item["reason"] = f"It expires after gameweek {c['stop_event']}, " + (
+                    "and this is the best week left for it." if later else "so there is little reason to save it.")
+            elif gain < save:
+                item["verdict"] = "Close call"
+                item["reason"] = (f"This is under {good}. The plan as a whole still comes out slightly ahead by playing it now.")
+            else:
+                item["verdict"] = "Worth playing this week"
+                item["reason"] = f"This beats {good}."
+        elif name in planned:
+            item["verdict"] = f"Wait for gameweek {weeks[planned[name]]}"
+            other = plan["steps"][0]["chip"]
+            item["reason"] = (f"You can only play one chip a week, and the {CHIP_NAMES[other]} is the better choice now."
+                              if other else "The plan gains more by using it then.") + " Check again nearer the time."
+        elif last:
+            item["verdict"] = "Likely to go unused"
+            item["reason"] = ("You can only play one chip a week, and your others are expected to gain more before this one expires."
+                              if len(chips) > 1 else "It is not expected to beat your normal team before it expires.")
+        else:
+            item["verdict"] = "Save it"
+            item["reason"] = (f"That is under {good}." if gain < save else
+                              "The gain is good, but another chip or your normal transfers come out ahead overall.")
+        item.update(gw=weeks[focus], without=round(without, 1), with_=round(with_, 1), gain=round(with_ - without, 1),
+                    times=[[weeks[k], round(v, 1)] for k, v in times.items()] if len(times) > 1 and not (planned.get(name) and plan['steps'][0]['chip']) else [],
+                    expires=c["stop_event"], left=c["stop_event"] - weeks[0] + 1)
+        out.append(item)
+    return sorted(out, key=lambda x: (not x["now"], x["left"]))
 
 
 def price_nights(data, now, deadline):
@@ -1222,7 +1310,7 @@ def when_to_move(outs, ins, sq, players, names, moves, to_play, after):
 
 
 def explain(sq, plan, best, singles, chips, weekly, weeks, pos, players, names, ok, minutes, games,
-            seen, danger, outlook, timing):
+            seen, danger, outlook, timing, normal, hit, compare):
     """Short plain-English reasons for this week's advice, as [title, text] pairs."""
     now, ids, n, out = plan["steps"][0], sq["ids"], len(weeks), []
     span = f"the next {n} gameweeks" if n > 1 else "this gameweek"
@@ -1253,14 +1341,16 @@ def explain(sq, plan, best, singles, chips, weekly, weeks, pos, players, names, 
         c = next(x for x in chips if x["name"] == chip and x["start_event"] <= weeks[0] <= x["stop_event"])
         open_ = [k for k, w in enumerate(weeks) if w <= c["stop_event"]]
         if chip == "wildcard":
-            gain = squad_value(plan["fresh"][0], weekly, pos) - squad_value(ids, weekly, pos)
+            x = next(x for x in compare if x["now"])
             text = [f"Rebuilding changes {count(len(now['ins']), 'player', 'players')} and is worth about "
-                    f"{gain:.0f} points over {span}, compared with keeping your squad as it is.", squad_trouble()]
+                    f"{x['gain']:.0f} points over {span}, compared with your best normal transfers.", squad_trouble()]
         else:
             if chip == "freehit":
-                gains = {k: week(plan["onceoff"][k], k)[0] - week(ids, k)[0] for k in open_ if k in plan["onceoff"]}
+                own = {k: week(normal, k)[0] - (0 if k else hit) for k in open_}
+                gains = {k: week(plan["onceoff"][k], k)[0] - own[k] for k in open_ if k in plan["onceoff"]}
                 text = [f"A one-week squad is estimated at {week(plan['onceoff'][0], 0)[0]:.0f} points, against "
-                        f"{week(ids, 0)[0]:.0f} for your own team.", squad_trouble()]
+                        f"{own[0]:.0f} for your own team{' after its best normal transfers' if set(normal) != set(ids) else ''}.",
+                        squad_trouble()]
             elif chip == "bboost":
                 gains = {k: week(now["ids"], k)[1] for k in open_}
                 text = [f"Your bench is estimated at {gains[0]:.0f} points this week, which would normally not count."]
@@ -1277,7 +1367,7 @@ def explain(sq, plan, best, singles, chips, weekly, weeks, pos, players, names, 
                     text.append(f"Gameweek {weeks[k]} looks about as good, so the timing is a close call.")
                 elif others[k] <= gains[0]:
                     text.append(f"It is the best week for it in this plan: the next best is gameweek {weeks[k]}, "
-                                f"at about {others[k]:.0f} extra points against {gains[0]:.0f} now.")
+                                f"where it would add about {others[k]:.0f} against {gains[0]:.0f} now.")
                 elif plan["steps"][k]["chip"]:
                     text.append(f"Gameweek {weeks[k]} looks better for it, but the plan uses your "
                                 f"{CHIP_NAMES[plan['steps'][k]['chip']]} then, and you can only play one a week.")
@@ -1520,21 +1610,11 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                         link=link if link.startswith("https://") else "", chance=round(100 * weekly_ok[i]))
         bulletins = [bulletin(i) for i in dict.fromkeys(list(sq["ids"]) + list(now["ins"]))
                      if P[i].get("news") and weekly_ok[i] < 1]
+        normal = [i for i in sq["ids"] if not best or i not in best["outs"]] + (list(best["ins"]) if best else [])
+        hit = best["hit"] if best else 0
+        compare = compare_chips(sq, P, weekly, weeks, pos, names, chips, plan, normal, hit)
         why = explain(sq, plan, best, singles, chips, weekly, weeks, pos, P, names, weekly_ok,
-                      lambda i: 90 * model.r[i]["share"], games, seen, danger, outlook, timing)
-        advice = chip_advice(sq, data, weeks, weekly, pos, names,
-                             lambda i, w: len(model.games.get((P[i]["team"], w), [])))
-        planned = {}
-        for x in plan["steps"]:
-            if x["chip"]:
-                planned.setdefault(CHIP_NAMES[x["chip"]], x["gw"])
-        for x in advice:
-            if x["name"] in planned and planned[x["name"]] <= x["expires"]:
-                x["text"] = ("Suggested this week. The reason is at the top." if planned[x["name"]] == weeks[0]
-                             else f"Pencilled in for gameweek {planned[x['name']]} in the plan above.")
-            elif x["expires"] <= weeks[-1]:
-                x["text"] = ("Likely to go unused. You can only play one chip a week, and your others are "
-                             "expected to gain more before this one expires.")
+                      lambda i: 90 * model.r[i]["share"], games, seen, danger, outlook, timing, normal, hit, compare)
         problems += [f"{w} (already made, or not a valid swap)" for w in sq["warnings"]]
         squad = dict(name=sq["name"], bank=sq["bank"] / 10, ft=sq["ft"],
                      choice=move(choice) if choice else None,
@@ -1546,7 +1626,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                                 squad=[names[i] for i in x["ids"]] if x["chip"] in ("wildcard", "freehit") else [])
                            for k, x in enumerate(plan["steps"])],
                      plan_gain=round(plan["total"] - plan["still"], 1),
-                     chips=advice, why=why, watch=watch, bulletins=bulletins)
+                     chips=compare, why=why, watch=watch, bulletins=bulletins)
     kinds = {2: "defenders", 3: "midfielders", 4: "forwards"}
 
     def soft_spots(team):
@@ -1658,7 +1738,7 @@ th button{all:unset;cursor:pointer}th[aria-sort]{color:var(--ink);font-weight:60
 .weeks{list-style:none;margin:14px 0 34px;padding:0}.weeks li{display:grid;grid-template-columns:62px minmax(0,1fr) auto;gap:4px 14px;padding:13px 16px}
 .weeks li+li{border-top:1px solid var(--line)}.weeks .big{font-size:24px;line-height:1.1}.weeks li:first-child{box-shadow:inset 4px 0 var(--accent)}
 .weeks .r{text-align:right}details summary{cursor:pointer;color:var(--accent);font-size:14px}
-.chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px 34px}.chips p{margin:0}
+.chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:18px 24px}.chips{align-items:start}.chip{padding:14px 16px}.chip p{margin:0 0 9px}.chip .top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:18px;margin-bottom:4px}.chip .top span{font-size:16px}.vs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:6px 0}.vs span{display:block;font-size:14px;color:var(--soft)}.vs .big{font-size:26px;line-height:1.15;color:var(--ink)}.chip table{margin:6px 0 8px}.chip td,.chip th{padding:6px 5px}.chip details{margin-top:4px}
 .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:12px 0 14px}label{display:grid;gap:3px;font-size:14px;color:var(--soft)}
 select,input{font:inherit;font-size:16px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 9px;height:40px;width:100%;min-width:0}
 .row{cursor:pointer}.row td:first-child{padding-right:0;color:var(--soft);width:34px}.row:hover td,.row[aria-expanded=true] td{background:color-mix(in srgb,var(--accent) 7%,transparent)}
@@ -1743,13 +1823,21 @@ if(S){const c=S.choice,C=S.lineup.captains[0],title=[S.chip?`Play your ${S.chip}
 $("band").innerHTML=`<div class="band"><div><span>This week for ${esc(S.name)}</span><div class="big">${title}</div><span>${S.ft} free transfer${S.ft===1?"":"s"}, £${S.bank.toFixed(1)}m in the bank${c&&c.hit?`, ${c.hit}-point hit`:""}</span></div>
 <div><span>Captain</span><div class="big">${esc(S.lineup.captain)}</div><span>${(2*C.pts).toFixed(1)} points expected</span></div>${dead}</div>`}
 else $("band").innerHTML=`<div class="band"><div><span>Rankings for every player</span><div class="big">Add your team ID for your own advice</div><span>Transfers, captain, line-up and chips</span></div><div><span>Top pick this week</span><div class="big">${esc(D.players.reduce((a,b)=>b.points[0]>a.points[0]?b:a).name)}</div><span>${Math.max(...D.players.map(p=>p.points[0])).toFixed(1)} points expected</span></div>${dead}</div>`;
+const chipCard=(c,open)=>{const f=x=>x.toFixed(1),two=c.rows.some(x=>x[0]),long=c.span>1;return `<div class="chip box"><div class="top"><b>${esc(c.name)}</b><span class="${c.now?"tag":"soft"}">${esc(c.verdict)}</span></div>
+<p>${esc(c.reason)}${c.now?"":` Use by gameweek ${c.expires}.`}</p>
+<div class="vs"><div><span>Without it</span><span class="big">${f(c.without)}</span></div><div><span>With it</span><span class="big">${f(c.with_)}</span></div><div><span>Difference</span><span class="big">${c.gain>0?"+":""}${f(c.gain)}</span></div></div>
+<small>Expected points ${long?`over the next ${c.span} gameweeks`:`in gameweek ${c.gw}`}. "Without it" ${long?"makes normal transfers every week":"includes the transfers the app would otherwise suggest"}.</small>
+${c.notes.map(t=>`<p style="margin-top:9px">${esc(t)}</p>`).join("")}
+${c.times.length?`<p style="margin-top:9px">Gain by gameweek: ${c.times.map(t=>`GW${t[0]} <b>${t[1]>0?"+":""}${f(t[1])}</b>`).join(", ")}</p>`:""}
+${c.rows.length?`<details${open?" open":""}><summary>Player by player</summary><table><thead><tr>${two?'<th class="l">Without</th><th></th>':""}<th class="l">With</th><th></th><th>Change</th></tr></thead><tbody>${c.rows.map(x=>`<tr>${two?`<td class="l">${esc(x[0])}</td><td>${f(x[1])}</td>`:""}<td class="l">${esc(x[2])}</td><td>${f(x[3])}</td><td class="num">${x[3]-x[1]>0?"+":""}${f(x[3]-x[1])}</td></tr>`).join("")}</tbody></table>
+${c.same.length?`<small>${long?"Kept":"Starting either way"}: ${c.same.map(esc).join(", ")}.${long?" Rows show each player's own total. They will not add up to the difference above, which also allows for the bench, captains and later transfers.":""}</small>`:""}</details>`:""}</div>`};
 /* shirts: plain team colours, body then sleeves */
 const KIT={ARS:["#d8202a","#fff"],AVL:["#7a1f3d","#9cc7ea"],BOU:["#c8202f","#111"],BRE:["#d9252b","#fff"],BHA:["#1f5fc4","#fff"],CHE:["#1c3f9e","#1c3f9e"],COV:["#7cc0ec","#7cc0ec"],CRY:["#1d4fa3","#c8202f"],EVE:["#24439c","#24439c"],FUL:["#fff","#111"],HUL:["#f0a020","#111"],IPS:["#2a55b5","#fff"],LEE:["#fff","#fff"],LIV:["#c4142b","#c4142b"],MCI:["#8cc6ec","#8cc6ec"],MUN:["#d3202c","#d3202c"],NEW:["#1a1a1a","#fff"],NFO:["#d61f2b","#d61f2b"],SUN:["#e0242f","#fff"],TOT:["#fff","#1b2a52"]};
 const shirt=p=>{const[a,b]=p.pos==="GKP"?["#8b7bc4","#8b7bc4"]:KIT[p.team]||["#8a94a8","#8a94a8"];return `<svg viewBox="0 0 44 40" aria-hidden="true"><g stroke="#16223b" stroke-width="1.2" stroke-linejoin="round"><path fill="${b}" d="M12 3 2 11l5 9 6-4zM32 3l10 8-5 9-6-4z"/><path fill="${a}" d="M12 3h5c1 4 9 4 10 0h5l-1 34H13z"/></g></svg>`};
 const pl=(p,b)=>`<li class="pl">${shirt(p)}${!b&&p.name===S.lineup.captain?'<span class="arm" title="Captain">C</span>':!b&&p.name===S.lineup.vice?'<span class="arm vice" title="Vice-captain">V</span>':""}${p.news?`<span class="arm flag" tabindex="0" data-tip="${esc(p.news)}">!</span>`:""}<b>${esc(p.name)}</b><i>${p.games.length?p.games.map(g=>`${esc(g[0])} (${g[1]})`).join(", "):"Blank"}</i><small style="color:inherit;font-size:13px">${p.pts.toFixed(1)}</small></li>`;
 if(S){const c=S.choice,L=S.lineup,cap=L.captains,lead=cap.reduce((a,b)=>b.owned>=20&&b.pts>=cap[0].pts-1?(a&&a.pts>=b.pts?a:b):a,null)||cap[0],bold=cap.filter(p=>p.owned<20&&p.pts>=cap[0].pts-1.5).sort((a,b)=>b.haul-a.haul)[0];
 $("t-team").innerHTML=`<div class="home"><section style="grid-area:why"><h2>Why</h2>${S.why.map(x=>`<p><b>${esc(x[0])}:</b> ${say(x[1])}</p>`).join("")}
-${S.chip?`<p>${S.chip==="Wildcard"||S.chip==="Free Hit"?"The new squad is on the pitch here. ":""}A chip cannot be taken back once the deadline passes, so check the team news and that you agree first.</p>`:""}
+${S.chip?`<p>${S.chip==="Wildcard"||S.chip==="Free Hit"?"The new squad is on the pitch here. ":""}A chip cannot be taken back once the deadline passes, so check the team news and that you agree first.</p>${S.chips.filter(c=>c.now).map(c=>chipCard(c,1)).join("")}`:""}
 <h2 style="margin-top:22px">Team news</h2>${S.bulletins.length?`<ul style="margin:0;padding-left:20px">${S.bulletins.map(x=>`<li style="margin-bottom:7px"><b>${esc(x.name)}</b>${x.mine?"":" (suggested)"}: ${esc(x.news)}<small>${x.when?"Reported "+local(x.when).replace(/\.$/,"")+". ":""}${x.chance>0?`Treated as ${x.chance}% likely to play a normal match. `:""}${x.link?`<a href="${esc(x.link)}" target="_blank" rel="noopener">Read the source</a>`:""}</small></li>`).join("")}</ul>`:'<p class="soft">No injury, ban or fitness flags in your squad.</p>'}
 ${S.watch.length?`<h2 style="margin-top:22px">Price watch</h2><p class="soft">From FPL's own predictor. It is a guide, not a guarantee.</p><ul style="margin:0;padding-left:20px">${S.watch.map(x=>`<li><b>${esc(x.name)}</b> ${x.sure?"expected to":"close to a"} ${x.up?"rise":"fall"}, ${local(x.when)}</li>`).join("")}</ul>`:""}</section>
 <section style="grid-area:pitch"><h2>Your line-up: about ${L.total.toFixed(0)} points</h2>${c||S.chip?'<p class="soft">This is your team after following the advice.</p>':""}
@@ -1761,7 +1849,7 @@ ${S.watch.length?`<h2 style="margin-top:22px">Price watch</h2><p class="soft">Fr
 const act=x=>[x.chip?`<b>Play your ${x.chip}</b>`:"",x.ins.length&&x.chip!=="Wildcard"?`${and(x.outs)} out, <b>${and(x.ins)}</b> in${x.hit?` (${x.hit}-point hit)`:""}`:""].filter(Boolean).join("<br>")||"Save the transfer";
 $("t-plan").innerHTML=`<h2>Your next ${W.length} gameweeks</h2><p>Following this is worth about ${S.plan_gain.toFixed(0)} points more than making no changes. Only act on this week's line: the rest will change with injuries and form.</p>
 <ol class="weeks box">${S.plan.map(x=>`<li><div><small>GW</small><span class="big">${x.gw}</span></div><div>${act(x)}<small>Captain ${esc(x.captain)}. ${x.ft} free transfer${x.ft===1?"":"s"}, £${x.bank.toFixed(1)}m left after.</small>${x.squad.length?`<details><summary>See the full squad</summary><small>${x.squad.map(esc).join(", ")}</small></details>`:""}</div><div class="r"><small class="t">Est. points</small><span class="big">${x.pts.toFixed(0)}</span></div></li>`).join("")}</ol>
-<h2>Chips you have left</h2><div class="chips">${S.chips.length?S.chips.map(c=>`<p><b>${esc(c.name)}</b><small class="${c.left<=3?"news":""}">Use by gameweek ${c.expires}</small>${esc(c.text)}</p>`).join(""):"<p>None available right now.</p>"}</div>`}
+<h2>Chips you have left</h2><p>Each one is compared with your best team without it.</p><div class="chips">${S.chips.length?S.chips.map(c=>chipCard(c,c.now)).join(""):"<p>None available right now.</p>"}</div>`}
 /* players */
 W.forEach((w,i)=>$("span").add(new Option(i?`Next ${i+1} gameweeks`:`Gameweek ${w} only`,i+1)));$("span").value=W.length;
 const cols=[["name","Player","l"],["price","Price"],["total","Est. points"],["next","Next week"],["haul","10+ chance","wide"],["eye","Eye test","wide"],["owned","Owned %","wide"],[null,"Fixtures","l wide"]];
