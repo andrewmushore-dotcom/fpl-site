@@ -25,7 +25,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 import webbrowser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
 
@@ -676,9 +676,14 @@ def chances(p, deadlines, today):
         first = 100 if p.get("status") == "a" else 0
     first /= 100
     back = return_date(p.get("news"), today)
-    out = [FLAG.get(round(first * 100), first)]
+    # FPL dates a ban by the match he can return for, which may be days after that gameweek's deadline.
+    ends = list(deadlines[1:]) + [deadlines[-1] + timedelta(days=4)]
+    banned = p.get("status") == "s" and back
+    out = [0.95 if banned and back < ends[0] else FLAG.get(round(first * 100), first)]
     for i, d in enumerate(deadlines[1:], 1):
-        if first == 1:
+        if banned:
+            out.append(0.95 if back < ends[i] else 0.0)
+        elif first == 1:
             out.append(1.0)
         elif back:
             out.append(0.8 if d >= back else first)
