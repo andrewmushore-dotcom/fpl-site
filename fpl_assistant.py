@@ -1155,7 +1155,7 @@ def compare_chips(sq, players, weekly, weeks, pos, names, chips, plan, normal, h
         if planned.get(name) and name in ("bboost", "3xc"):      # judge it on the team you would have by then
             own[planned[name]] = plan["steps"][planned[name]]["ids"]
         base = {k: total(own[k], k) - (hit if not k else 0) for k in open_}
-        item = dict(name=CHIP_NAMES[name], now=now, rows=[], notes=[], same=[], span=1)
+        item = dict(name=CHIP_NAMES[name], now=now, rows=[], squad=[], notes=[], same=[], span=1)
         if name == "wildcard":
             new = plan["fresh"][0]
             worth = sq["bank"] + sum(sq["selling"][i] for i in sq["ids"])
@@ -1184,6 +1184,10 @@ def compare_chips(sq, players, weekly, weeks, pos, names, chips, plan, normal, h
                 _, xi2, cap2, _ = best_team(new, weekly[focus], pos)
                 item["rows"] = swaps(xi, xi2, weekly[focus])
                 item["same"] = [names[i] for i in xi2 if i in xi]
+                was, new_in = ([i for i in x if i not in y] for x, y in ((sq["ids"], new), (new, sq["ids"])))
+                was, new_in = (sorted(x, key=lambda i: (pos[i], -weekly[focus][i])) for x in (was, new_in))
+                item["squad"] = [[names[a], round(weekly[focus][a], 1), names[b], round(weekly[focus][b], 1),
+                                  "Starts" if b in xi2 else "Bench", b in normal] for a, b in zip(was, new_in)]
                 a, b = cap[0], cap2[0]
                 if a != b:
                     item["rows"].append([f"{names[a]} (captain bonus)", round(weekly[focus][a], 1),
@@ -1829,8 +1833,9 @@ const chipCard=(c,open)=>{const f=x=>x.toFixed(1),two=c.rows.some(x=>x[0]),long=
 <small>Expected points ${long?`over the next ${c.span} gameweeks`:`in gameweek ${c.gw}`}. "Without it" ${long?"makes normal transfers every week":"includes the transfers the app would otherwise suggest"}.</small>
 ${c.notes.map(t=>`<p style="margin-top:9px">${esc(t)}</p>`).join("")}
 ${c.times.length?`<p style="margin-top:9px">Gain by gameweek: ${c.times.map(t=>`GW${t[0]} <b>${t[1]>0?"+":""}${f(t[1])}</b>`).join(", ")}</p>`:""}
-${c.rows.length?`<details${open?" open":""}><summary>Player by player</summary><table><thead><tr>${two?'<th class="l">Without</th><th></th>':""}<th class="l">With</th><th></th><th>Change</th></tr></thead><tbody>${c.rows.map(x=>`<tr>${two?`<td class="l">${esc(x[0])}</td><td>${f(x[1])}</td>`:""}<td class="l">${esc(x[2])}</td><td>${f(x[3])}</td><td class="num">${x[3]-x[1]>0?"+":""}${f(x[3]-x[1])}</td></tr>`).join("")}</tbody></table>
-${c.same.length?`<small>${long?"Kept":"Starting either way"}: ${c.same.map(esc).join(", ")}.${long?" Rows show each player's own total. They will not add up to the difference above, which also allows for the bench, captains and later transfers.":""}</small>`:""}</details>`:""}</div>`};
+${c.rows.length?`<details${open?" open":""}><summary>Player by player</summary>${c.squad.length?'<p style="margin:10px 0 0"><b>Where the points come from</b></p><small>Starting line-ups compared, without the chip and with it.</small>':""}<table><thead><tr>${two?'<th class="l">Without</th><th></th>':""}<th class="l">With</th><th></th><th>Change</th></tr></thead><tbody>${c.rows.map(x=>`<tr>${two?`<td class="l">${esc(x[0])}</td><td>${f(x[1])}</td>`:""}<td class="l">${esc(x[2])}</td><td>${f(x[3])}</td><td class="num">${x[3]-x[1]>0?"+":""}${f(x[3]-x[1])}</td></tr>`).join("")}</tbody></table>
+${c.same.length?`<small>${long?"Kept":"Starting either way"}: ${c.same.map(esc).join(", ")}.${long?" Rows show each player's own total. They will not add up to the difference above, which also allows for the bench, captains and later transfers.":""}</small>`:""}
+${c.squad.length?`<p style="margin:16px 0 0"><b>All ${c.squad.length} change${c.squad.length===1?"":"s"} to your squad</b></p><small>From the squad you own now. Bench players only score if a starter does not play.</small><table><thead><tr><th class="l">Out</th><th></th><th class="l">In</th><th></th><th>Role</th></tr></thead><tbody>${c.squad.map(x=>`<tr><td class="l">${esc(x[0])}</td><td>${f(x[1])}</td><td class="l">${esc(x[2])}${x[5]?"<small>Suggested without the chip too</small>":""}</td><td>${f(x[3])}</td><td>${x[4]}</td></tr>`).join("")}</tbody></table>`:""}</details>`:""}</div>`};
 /* shirts: plain team colours, body then sleeves */
 const KIT={ARS:["#d8202a","#fff"],AVL:["#7a1f3d","#9cc7ea"],BOU:["#c8202f","#111"],BRE:["#d9252b","#fff"],BHA:["#1f5fc4","#fff"],CHE:["#1c3f9e","#1c3f9e"],COV:["#7cc0ec","#7cc0ec"],CRY:["#1d4fa3","#c8202f"],EVE:["#24439c","#24439c"],FUL:["#fff","#111"],HUL:["#f0a020","#111"],IPS:["#2a55b5","#fff"],LEE:["#fff","#fff"],LIV:["#c4142b","#c4142b"],MCI:["#8cc6ec","#8cc6ec"],MUN:["#d3202c","#d3202c"],NEW:["#1a1a1a","#fff"],NFO:["#d61f2b","#d61f2b"],SUN:["#e0242f","#fff"],TOT:["#fff","#1b2a52"]};
 const shirt=p=>{const[a,b]=p.pos==="GKP"?["#8b7bc4","#8b7bc4"]:KIT[p.team]||["#8a94a8","#8a94a8"];return `<svg viewBox="0 0 44 40" aria-hidden="true"><g stroke="#16223b" stroke-width="1.2" stroke-linejoin="round"><path fill="${b}" d="M12 3 2 11l5 9 6-4zM32 3l10 8-5 9-6-4z"/><path fill="${a}" d="M12 3h5c1 4 9 4 10 0h5l-1 34H13z"/></g></svg>`};
