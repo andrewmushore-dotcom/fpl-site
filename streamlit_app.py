@@ -62,6 +62,35 @@ def advice(team, notes):
     return fpl.page(result)
 
 
+@st.cache_data(ttl=1800, max_entries=60, show_spinner=False)
+def live_setup(team, gameweek):
+    s = shared_data()
+    return fpl.live_setup(team, s["data"], s["fixtures"], s["live"], s["last"])
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def live_week(gameweek):
+    """Scores at this moment, downloaded at most every two minutes for all visitors together."""
+    return fpl.live_week(gameweek)
+
+
+def add_live(html, team):
+    """The gameweek being played. If anything goes wrong the rest of the page is still shown."""
+    try:
+        gameweek = next((e["id"] for e in shared_data()["data"]["events"] if e["is_current"] and not e["finished"]), None)
+        if not gameweek:
+            return html
+        try:
+            setup = live_setup(team, gameweek)
+        except Exception as problem:         # for example, a team that skipped this gameweek
+            print("LIVE", type(problem).__name__, problem)
+            setup = live_setup(None, gameweek)
+        return fpl.with_live(html, fpl.live_now(setup, live_week(gameweek))) if setup else html
+    except Exception as problem:
+        print("LIVE", type(problem).__name__, problem)
+        return html
+
+
 @st.cache_resource(show_spinner=False)
 def last_good():
     """The latest working page for each team, kept in case a source goes down."""
@@ -127,6 +156,7 @@ try:
             hours = (datetime.now(timezone.utc) - when).total_seconds() / 3600
             st.info(f"FPL is not answering right now, which is normal around a deadline. This is your advice "
                     f"from {'less than an hour' if hours < 1 else f'about {hours:.0f} hours'} ago.")
+        html = add_live(html, team)
     theme = "dark" if dark else "light"
     st.iframe(html.replace("<h1>The Backroom</h1>", "")
               .replace('<html lang="en">', f'<html lang="en" data-theme="{theme}">'), height="content")
