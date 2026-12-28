@@ -75,9 +75,9 @@ def live_week(gameweek):
 
 
 def add_live(html, team):
-    """The gameweek being played. If anything goes wrong the rest of the page is still shown."""
+    """The gameweek being played, or the last one until the next deadline. If anything goes wrong the rest of the page is still shown."""
     try:
-        gameweek = next((e["id"] for e in shared_data()["data"]["events"] if e["is_current"] and not e["finished"]), None)
+        gameweek = next((e["id"] for e in shared_data()["data"]["events"] if e["is_current"]), None)
         if not gameweek:
             return html
         try:

@@ -1663,9 +1663,9 @@ def report_card(tid, data, fixtures, live, last):
 
 
 def live_setup(tid, data, fixtures, live, last):
-    """Everything about the gameweek being played that does not change once it has started."""
-    current = next((e for e in data["events"] if e["is_current"] and not e["finished"]), None)
-    if not current or current["id"] in live and all(f["finished"] for f in fixtures if f["event"] == current["id"]):
+    """The gameweek being played, or the last one until the next deadline: everything that no longer changes."""
+    current = next((e for e in data["events"] if e["is_current"]), None)
+    if not current:
         return None
     gw = current["id"]
     earlier = {g: w for g, w in live.items() if g < gw}
@@ -1783,7 +1783,7 @@ def live_now(setup, week):
     summary["over"] = [card(i) for i in sorted(active, key=lambda i: active[i] - actual(i))[:5] if actual(i) > active[i] + 2]
     summary["under"] = [card(i) for i in sorted(seen, key=lambda i: actual(i) - seen[i])[:5]] if done else []
     team = setup["team"]
-    return dict(gw=setup["gw"], at=week["at"], ended=ended, games=games, summary=summary, chip=team and team["chip"],
+    return dict(gw=setup["gw"], at=week["at"], ended=ended, final=all(f["finished"] for f in week["games"]), games=games, summary=summary, chip=team and team["chip"],
                 you=team and tally(team["you"]), site=team and team["site"] and tally(team["site"]),
                 outs=team and team["site"] and team["site"]["outs"], ins=team and team["site"] and team["site"]["ins"])
 
@@ -2218,7 +2218,7 @@ ${d&&d.rows.length?`<h2 class="gap">Where the difference came from</h2><p class=
 if(NOW){const N=NOW,Y=N.you,B=N.site,sg=x=>(x>0?"+":"")+x,word={done:"Finished",playing:"Playing",waiting:"To play"},vs=(a,e)=>Math.abs(a-e)<1?"about as expected":a>e?`${(a-e).toFixed(0)} above expected`:`${(e-a).toFixed(0)} below expected`,q=N.summary;
 const side=(t,h,note)=>`<section><h2>${h}: ${t.total} points${N.ended?"":" so far"}</h2><p class="soft">${note}${t.hit?` Includes a ${t.hit}-point hit.`:""}</p><div class="box"><table><thead><tr><th class="l">Player</th><th data-k="Live points">Points</th><th data-k="Live expected">Expected</th><th class="l">Status</th></tr></thead><tbody>${t.rows.map(p=>`<tr><td class="l"><b>${esc(p.name)}</b>${p.lead>1?` <span class="tag">${p.lead>2?"Captain x3":"Captain"}</span>`:p.sub?' <span class="tag">Substitute</span>':""}</td><td class="num">${p.state==="waiting"?"-":p.got}</td><td>${p.exp.toFixed(1)}</td><td class="l ${p.state==="playing"?"tag":"soft"}">${p.state==="done"&&!p.minutes?"Did not play":word[p.state]}</td></tr>`).join("")}</tbody></table></div></section>`;
 const box=(t,h)=>`<div><span>${h}</span><span class="big">${t.total}</span><small>${t.done?`${t.done_got} from ${t.done} finished player${t.done===1?"":"s"}, ${t.done_exp.toFixed(0)} expected`:"No player has finished yet"}</small>${N.ended?`<small>Expected ${t.start.toFixed(0)} beforehand</small>`:`<small>On course for about ${t.course.toFixed(0)}, expected ${t.start.toFixed(0)} beforehand</small>`}</div>`;
-$("t-live").innerHTML=`<h2>Gameweek ${N.gw} ${N.ended?"scores":"live"}</h2><p class="soft">Updated ${new Date(N.at).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}. Refresh the page for the latest. ${N.ended?"Every match is over, but bonus points may still change.":"Bonus points and substitutes are only settled after the matches."}</p>
+$("t-live").innerHTML=`<h2>Gameweek ${N.gw} ${N.final?"final scores":N.ended?"scores":"live"}</h2><p class="soft">Updated ${new Date(N.at).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}. ${N.final?"This stays here until the next deadline.":"Refresh the page for the latest. "+(N.ended?"Every match is over, but bonus points may still change.":"Bonus points and substitutes are only settled after the matches.")}</p>
 ${Y?`<div class="box chip"><div class="vs live">${box(Y,"Your team")}${B?box(B,"The Backroom's pick"):""}</div></div>${N.chip?`<p style="margin-top:10px">You played your ${esc(N.chip)}, so the two teams are not a fair comparison this week.</p>`:""}${B?`<p style="margin-top:10px"><b>Its advice was:</b> ${N.ins.length?`${and(N.outs)} out, <b>${and(N.ins)}</b> in`:"no transfer"}.</p>`:""}`:""}
 <h2 class="gap">How the predictions are doing</h2>${q.games?`<div class="box chip"><div class="vs live"><div><span>Goals in ${q.games} finished match${q.games===1?"":"es"}</span><span class="big">${q.goals}</span><small>${q.goals_exp.toFixed(1)} expected</small></div><div><span>Clean sheets</span><span class="big">${q.sheets}</span><small>${q.sheets_exp.toFixed(1)} expected</small></div>${q.top?`<div><span>Average of its top ${q.top[0]} players</span><span class="big">${q.top[1].toFixed(1)}</span><small>${q.top[2].toFixed(1)} expected</small></div>`:""}</div></div>`:"<p>No match has finished yet.</p>"}
 <h2 class="gap">Matches</h2><p class="soft">Expected goals are averages, so one match can easily differ. The totals above are the fairer test.</p><div class="games">${N.games.map(m=>`<div class="game"><div class="s"><b>${m.home}</b><span class="big">${m.state==="waiting"?"v":`${m.hs} – ${m.as_}`}</span><b>${m.away}</b></div><small class="${m.state==="playing"?"tag":""}">${m.state==="done"?"Full time":m.state==="playing"?`Playing, ${m.minutes} min`:local(m.when)}</small>${m.hg?`<small>Expected goals: ${m.hg.toFixed(1)} – ${m.ag.toFixed(1)}</small><small>Clean sheet chance: ${m.home} ${m.hcs}%${m.state!=="waiting"&&m.as_===0?m.state==="done"?" (kept)":" (still on)":""}, ${m.away} ${m.acs}%${m.state!=="waiting"&&m.hs===0?m.state==="done"?" (kept)":" (still on)":""}</small>`:""}</div>`).join("")}</div>
@@ -2253,7 +2253,7 @@ $("t-games").innerHTML=`<h2>Gameweek ${W[0]} matches</h2><p class="soft">The big
 <h2 class="gap">How it would have done</h2>${T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="box" style="max-width:760px"><table><thead><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr></thead><tbody>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</tbody></table></div><p class="soft" style="margin-top:9px">Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>"}
 <h2 class="gap">Data check</h2><p class="soft">Every source is checked each time the data refreshes. Nothing needs uploading.</p><div class="box" style="max-width:760px"><table><tbody>${D.health.map(x=>`<tr><td class="l"><b>${esc(x[0])}</b><small>${say(x[2])}</small></td><td class="${x[1]==="bad"?"news":x[1]==="ok"?"tag":"soft"}">${{ok:"Good",wait:"Waiting",bad:"Problem"}[x[1]]}</td></tr>`).join("")}</tbody></table></div>`;
 /* tabs */
-const tabs=[["team","My team"],["live","Live"],["plan","Plan and chips"],["report","Report card"],["players","Players"],["games","Matches"]].filter(t=>t[0]==="live"?NOW:S||t[0]==="players"||t[0]==="games"),bar=document.querySelector(".tabs");
+const tabs=[["team","My team"],["live",NOW&&NOW.final?"Last week":"Live"],["plan","Plan and chips"],["report","Report card"],["players","Players"],["games","Matches"]].filter(t=>t[0]==="live"?NOW:S||t[0]==="players"||t[0]==="games"),bar=document.querySelector(".tabs");
 bar.innerHTML=tabs.map(([k,t])=>`<button role="tab" id="b-${k}" aria-controls="t-${k}">${t}</button>`).join("");
 function go(k){["team","live","plan","report","players","games"].forEach(x=>{$("t-"+x).hidden=x!==k;const b=$("b-"+x);if(b){b.setAttribute("aria-selected",x===k);b.tabIndex=x===k?0:-1}});hideTip()}
 bar.onclick=e=>{const b=e.target.closest("button");if(b)go(b.id.slice(2))};
