@@ -1135,7 +1135,67 @@ def open_chips(sq, data, gw):
                         for g, n in sq["used"].items())]
 
 
-def compare_chips(sq, players, weekly, weeks, pos, names, chips, plan, normal, hit):
+# Blank and double gameweeks experts expect but FPL has not confirmed. Once FPL moves a match,
+# the site sees it for itself and shows the confirmed version instead.
+EXPECTED_CHECKED = "27 December 2026"
+EXPECTED_SEASON = 2026
+EXPECTED = [
+    dict(gws=[25, 26], kind="double", sure="Possible", why="Matches moved from gameweek 30 could be played early.",
+         known="From early February"),
+    dict(gws=[30], kind="blank", sure="Likely", why="It clashes with the Carabao Cup final, so two of these four matches should move.",
+         known="After 2 February", risk=[("MCI", "MUN"), ("EVE", "TOT"), ("FUL", "LIV"), ("IPS", "CRY")]),
+    dict(gws=[32], kind="double", sure="Likely", why="There is a free midweek for rearranged matches.", known="February or later"),
+    dict(gws=[33], kind="blank", sure="Likely", why="It clashes with the FA Cup semi-finals.", known="After the quarter-finals in early April"),
+    dict(gws=[35, 36], kind="double", sure="Likely", why="Free midweeks for matches moved from gameweek 33.", known="April"),
+]
+
+
+def blanks_and_doubles(data, fixtures, start, mine, names):
+    """Confirmed blanks and doubles from FPL's own list, then the expected ones it does not show yet."""
+    short, count = {t["id"]: t["short_name"] for t in data["teams"]}, {}
+    for f in fixtures:
+        if f["event"] and f["event"] >= start:
+            week = count.setdefault(f["event"], {})
+            for t in (f["team_h"], f["team_a"]):
+                week[t] = week.get(t, 0) + 1
+    owned = lambda clubs: [names[i] for i, t in mine if short[t] in clubs]
+    out, seen = [], set()
+    for gw, week in sorted(count.items()):
+        if len(week) < 8:                     # not a real list of matches yet
+            continue
+        for kind, clubs in (("blank", [short[t] for t in short if t not in week]),
+                            ("double", [short[t] for t, n in week.items() if n > 1])):
+            if clubs:
+                seen.add((gw, kind))
+                out.append(dict(order=gw, gw=str(gw), kind=kind, status="Confirmed", teams=", ".join(sorted(clubs)),
+                                why="", known="", mine=owned(clubs)))
+    if int(data["events"][0]["deadline_time"][:4]) == EXPECTED_SEASON:
+        pairs = {(f["event"], short[f["team_h"]], short[f["team_a"]]) for f in fixtures}
+        for x in EXPECTED:
+            if x["gws"][-1] < start or any((g, x["kind"]) in seen for g in x["gws"]):
+                continue
+            risk = [m for m in x.get("risk", []) if (x["gws"][0], *m) in pairs]
+            clubs = [t for m in risk for t in m]
+            out.append(dict(order=x["gws"][0], gw=" or ".join(map(str, x["gws"])), kind=x["kind"], status=x["sure"],
+                            teams=", ".join(f"{a} v {b}" for a, b in risk) or "Not known yet", why=x["why"],
+                            known=x["known"], mine=owned(clubs)))
+    return sorted(out, key=lambda x: x["order"])
+
+
+def chip_targets(calendar):
+    """The kind of week each saved chip is waiting for."""
+    weeks = lambda kind: [x["gw"] for x in calendar if x["kind"] == kind and x["status"] != "Possible"]
+    blank, double = weeks("blank"), weeks("double")
+    say = lambda kind, l: f"the {kind} gameweeks around {' and '.join(l[:2]) if len(l) < 3 else ', '.join(l[:-1]) + ' and ' + l[-1]}"
+    out = {}
+    if blank:
+        out["freehit"] = say("blank", blank)
+    if double:
+        out["bboost"] = out["3xc"] = say("double", double)      # a Wildcard does well early too
+    return out
+
+
+def compare_chips(sq, players, weekly, weeks, pos, names, chips, plan, normal, hit, targets=None):
     """Each playable chip against your best week without it, player by player.
     `normal` is your squad after the suggested transfers and `hit` is what they cost."""
     out, planned = [], {}
@@ -1254,8 +1314,11 @@ def compare_chips(sq, players, weekly, weeks, pos, names, chips, plan, normal, h
                               if len(chips) > 1 else "It is not expected to beat your normal team before it expires.")
         else:
             item["verdict"] = "Save it"
-            item["reason"] = (f"That is under {good}." if gain < save else
+            item["reason"] = (f"That is about level with {good.replace("about ", "the ", 1)}." if save - 0.5 <= gain < save else
+                              f"That is under {good}." if gain < save else
                               "The gain is good, but another chip or your normal transfers come out ahead overall.")
+        if not now and not last and targets and targets.get(name):
+            item["notes"].append(f"What to save it for: {targets[name]}. Not all of these are confirmed.")
         item.update(gw=weeks[focus], without=round(without, 1), with_=round(with_, 1), gain=round(with_ - without, 1),
                     times=[[weeks[k], round(v, 1)] for k, v in times.items()] if len(times) > 1 and not (planned.get(name) and plan['steps'][0]['chip']) else [],
                     expires=c["stop_event"], left=c["stop_event"] - weeks[0] + 1)
@@ -1892,7 +1955,8 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                      if P[i].get("news") and weekly_ok[i] < 1]
         normal = [i for i in sq["ids"] if not best or i not in best["outs"]] + (list(best["ins"]) if best else [])
         hit = best["hit"] if best else 0
-        compare = compare_chips(sq, P, weekly, weeks, pos, names, chips, plan, normal, hit)
+        ahead = blanks_and_doubles(data, fixtures, weeks[0], [(i, P[i]["team"]) for i in sq["ids"]], names)
+        compare = compare_chips(sq, P, weekly, weeks, pos, names, chips, plan, normal, hit, chip_targets(ahead))
         why = explain(sq, plan, best, singles, chips, weekly, weeks, pos, P, names, weekly_ok,
                       lambda i: 90 * model.r[i]["share"], games, seen, danger, outlook, timing, normal, hit, compare)
         problems += [f"{w} (already made, or not a valid swap)" for w in sq["warnings"]]
@@ -1906,7 +1970,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                                 squad=[names[i] for i in x["ids"]] if x["chip"] in ("wildcard", "freehit") else [])
                            for k, x in enumerate(plan["steps"])],
                      plan_gain=round(plan["total"] - plan["still"], 1),
-                     chips=compare, why=why, watch=watch, bulletins=bulletins)
+                     chips=compare, ahead=ahead, ahead_checked=EXPECTED_CHECKED, why=why, watch=watch, bulletins=bulletins)
         try:
             squad["report"] = report_card(tid, data, fixtures, live, last)
         except Exception as problem:     # looking back must never stop this week's advice
@@ -2137,7 +2201,8 @@ ${S.watch.length?`<h2 style="margin-top:22px">Price watch</h2><p class="soft">Fr
 const act=x=>[x.chip?`<b>Play your ${x.chip}</b>`:"",x.ins.length&&x.chip!=="Wildcard"?`${and(x.outs)} out, <b>${and(x.ins)}</b> in${x.hit?` (${x.hit}-point hit)`:""}`:""].filter(Boolean).join("<br>")||"Save the transfer";
 $("t-plan").innerHTML=`<h2>Your next ${W.length} gameweeks</h2><p>Following this is worth about ${S.plan_gain.toFixed(0)} points more than making no changes. Only act on this week's line: the rest will change with injuries and form.</p>
 <ol class="weeks box">${S.plan.map(x=>`<li><div><small>GW</small><span class="big">${x.gw}</span></div><div>${act(x)}<small>Captain ${esc(x.captain)}. ${x.ft} free transfer${x.ft===1?"":"s"}, £${x.bank.toFixed(1)}m left after.</small>${x.squad.length?`<details><summary>See the full squad</summary><small>${x.squad.map(esc).join(", ")}</small></details>`:""}</div><div class="r"><small class="t">Est. points</small><span class="big">${x.pts.toFixed(0)}</span></div></li>`).join("")}</ol>
-<h2>Chips you have left</h2><p>Each one is compared with your best team without it.</p><div class="chips">${S.chips.length?S.chips.map(c=>chipCard(c,c.now)).join(""):"<p>None available right now.</p>"}</div>`}
+<h2>Chips you have left</h2><p>Each one is compared with your best team without it.</p><div class="chips">${S.chips.length?S.chips.map(c=>chipCard(c,c.now)).join(""):"<p>None available right now.</p>"}</div>
+${S.ahead.length?`<h2 class="gap">Blanks and doubles ahead</h2><p>In a blank gameweek some teams do not play. In a double, some play twice. These are the best weeks for your second set of chips.</p><div class="box"><table><thead><tr><th class="l">Gameweek</th><th class="l">Status</th><th class="l">Teams</th><th class="l wide">Why</th><th class="l wide">When we will know</th></tr></thead><tbody>${S.ahead.map(x=>`<tr><td class="l"><b>${x.gw}</b><small>${x.kind==="blank"?"Blank":"Double"}</small></td><td class="l"><span class="${x.status==="Confirmed"?"tag":""}">${x.status}</span></td><td class="l" style="white-space:normal">${esc(x.teams)}${x.mine.length?`<small>Yours: ${x.mine.map(esc).join(", ")}</small>`:""}</td><td class="l wide" style="white-space:normal">${esc(x.why)||"FPL has moved the matches."}</td><td class="l wide" style="white-space:normal">${esc(x.known)||"Confirmed"}</td></tr>`).join("")}</tbody></table></div><p class="soft" style="margin-top:10px">Only confirmed ones count in the points above. The rest are expert forecasts, last checked on ${esc(S.ahead_checked)}, and they can change.</p>`:""}`}
 /* report card */
 if(S){const R=S.report,sg=x=>(x>0?"+":"")+x,gap=x=>x===0?"the same as you":`${Math.abs(x)} point${Math.abs(x)===1?"":"s"} ${x>0?"more":"fewer"} than you`;
 if(!R)$("t-report").innerHTML="<h2>Report card</h2><p>There is not enough history to mark yet, or the data for past gameweeks could not be loaded.</p>";
