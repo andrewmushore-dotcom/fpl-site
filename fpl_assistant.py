@@ -931,6 +931,8 @@ def suggest_transfers(sq, players, weekly, pos):
 
 def improve_squad(ids, money, weekly, players, pos, start=0, rounds=25):
     """Rebuild a whole squad (Wildcard or Free Hit) by repeated best swaps.
+    Kept players are charged their full price, which leaves a little money spare. Spending it
+    added under 0.1 points a week in tests, so it is better kept as cover for price rises.
     `money` is the bank plus what the current squad sells for."""
     weeks = weekly[start:]
     total = {i: sum(LATER_WEEK_WEIGHT ** k * w[i] for k, w in enumerate(weeks)) for i in weekly[0]}
@@ -1351,6 +1353,37 @@ def price_move(p, nights, now):
     return (1 if last > 0 else -1, nights[-1][0], False) if abs(last) >= 90 else None
 
 
+def sale_loss(i, players, sq):
+    """What you lose, in tenths of a million, if a player you are selling drops one step in price."""
+    price, sell = players[i]["now_cost"], sq["selling"].get(i, players[i]["now_cost"])
+    paid = 2 * sell - price if sell < price else None     # half of any profit is lost, so a fall may cost nothing
+    new = price - 1
+    return sell - (min(sell, new) if paid is None else paid + max(0, new - paid) // 2)
+
+
+def money_warning(outs, ins, sq, players, names, moves, chip=None):
+    """The last moment these changes are affordable, if price changes before the deadline would break them."""
+    if not ins:
+        return None
+    spare = sq["bank"] + sum(sq["selling"][i] for i in outs) - sum(players[i]["now_cost"] for i in ins)
+    steps = [(moves[i][1], 1, i, True, moves[i][2]) for i in ins if moves.get(i) and moves[i][0] > 0]
+    steps += [(moves[i][1], k, i, False, moves[i][2]) for i in outs
+              if moves.get(i) and moves[i][0] < 0 and (k := sale_loss(i, players, sq)) > 0]
+    steps.sort(key=lambda x: (x[0], names[x[2]]))
+    out = dict(spare=round(spare / 10, 1), chip=chip, when=None)
+    for sure in (True, False):           # first the changes FPL expects, then the ones that are only close
+        lost, seen = 0, []
+        for k, (night, cost, i, up, certain) in enumerate(steps):
+            if sure and not certain:
+                continue
+            lost += cost
+            seen.append([names[i], "rise" if up else "fall"])
+            last = all(x[0] != night or (sure and not x[4]) for x in steps[k + 1:])
+            if lost > spare and last:
+                return dict(out, when=night.isoformat(), sure=sure, moves=seen, short=round((lost - spare) / 10, 1))
+    return out
+
+
 def when_to_move(outs, ins, sq, players, names, moves, to_play, after):
     """Go now to beat a price change, or wait for team news?"""
     up = [i for i in ins if moves.get(i) and moves[i][0] > 0]
@@ -1358,11 +1391,7 @@ def when_to_move(outs, ins, sq, players, names, moves, to_play, after):
     if not up and not down:
         return "No price change is expected to affect this, so wait for the team news before the deadline."
     lost = len(up)
-    for i in down:                       # half of any profit is lost, so a fall may cost nothing
-        price, sell = players[i]["now_cost"], sq["selling"].get(i, players[i]["now_cost"])
-        paid = 2 * sell - price if sell < price else None
-        new = price - 1
-        lost += sell - (min(sell, new) if paid is None else paid + max(0, new - paid) // 2)
+    lost += sum(sale_loss(i, players, sq) for i in down)
     what = [f"{names[i]} is {'expected to' if moves[i][2] else 'close to a'} {'rise' if i in up else 'fall'} in price"
             for i in up + down]
     first = min(moves[i][1] for i in up + down)
@@ -1946,6 +1975,14 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                       mine=i in mine)
                  for i in list(sq["ids"]) + [x for x in now["ins"] if x not in mine]
                  if prices.get(i) and (prices[i][0] < 0 or i not in mine)]
+        swap = now["chip"] in ("wildcard", "freehit")
+        new_in = [i for i in now["ids"] if i not in mine] if swap else list(now["ins"])
+        new_out = [i for i in sq["ids"] if i not in now["ids"]] if swap else list(now["outs"])
+        money = money_warning(new_out, new_in, sq, P, names, prices, CHIP_NAMES.get(now["chip"]) if swap else None)
+        if swap:
+            watch += [dict(name=names[i], up=True, sure=prices[i][2], when=prices[i][1].isoformat(), mine=False)
+                      for i in new_in if prices.get(i) and prices[i][0] > 0 and names[i] not in {x["name"] for x in watch}]
+
         def bulletin(i):
             q = P[i]
             link = q.get("scout_news_link") or ""
@@ -1970,7 +2007,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
                                 squad=[names[i] for i in x["ids"]] if x["chip"] in ("wildcard", "freehit") else [])
                            for k, x in enumerate(plan["steps"])],
                      plan_gain=round(plan["total"] - plan["still"], 1),
-                     chips=compare, ahead=ahead, ahead_checked=EXPECTED_CHECKED, why=why, watch=watch, bulletins=bulletins)
+                     chips=compare, ahead=ahead, ahead_checked=EXPECTED_CHECKED, why=why, watch=watch, money=money, bulletins=bulletins)
         try:
             squad["report"] = report_card(tid, data, fixtures, live, last)
         except Exception as problem:     # looking back must never stop this week's advice
@@ -2101,7 +2138,7 @@ dt{font-size:14px;color:var(--soft)}dd{margin:0;font-weight:600}
 .tabs button{padding:12px 9px;font-size:18px}.wide{display:none}th,td{padding:9px 7px}.weeks li{grid-template-columns:44px minmax(0,1fr) auto;padding:13px 11px;gap:4px 10px}
 main{padding:14px 12px 40px}.pl svg{width:38px;height:35px}.pl b{font-size:12px}.pl i{font-size:11px}}
 </style></head><body><main><h1>The Backroom</h1>
-<div id="notes"></div><div id="band"></div>
+<div id="notes"></div><div id="band"></div><div id="money"></div>
 <div class="tabs" role="tablist" aria-label="Sections"></div>
 <div id="t-team" role="tabpanel"></div><div id="t-plan" role="tabpanel"></div><div id="t-report" role="tabpanel"></div><div id="t-live" role="tabpanel"></div>
 <div id="t-players" role="tabpanel"><h2>Player rankings</h2><p class="soft">Tap or click a player for more detail.</p><div class="controls">
@@ -2173,7 +2210,8 @@ setInterval(()=>{$("left").textContent=left()},3e4);
 if(S){const c=S.choice,C=S.lineup.captains[0],title=[S.chip?`Play your ${S.chip}`:"",c?(c.ins.length>2?`Make ${c.ins.length} transfers`:`${and(c.outs)} out, ${and(c.ins)} in`):S.chip?"":"Save your transfer"].filter(Boolean).join("<br>");
 $("band").innerHTML=`<div class="band"><div><span>This week for ${esc(S.name)}</span><div class="big">${title}</div><span>${S.ft} free transfer${S.ft===1?"":"s"}, £${S.bank.toFixed(1)}m in the bank${c&&c.hit?`, ${c.hit}-point hit`:""}</span></div>
 <div><span>Captain</span><div class="big">${esc(S.lineup.captain)}</div><span>${(2*C.pts).toFixed(1)} points expected</span></div>${dead}</div>`}
-else $("band").innerHTML=`<div class="band"><div><span>Rankings for every player</span><div class="big">Add your team ID for your own advice</div><span>Transfers, captain, line-up and chips</span></div><div><span>Top pick this week</span><div class="big">${esc(D.players.reduce((a,b)=>b.points[0]>a.points[0]?b:a).name)}</div><span>${Math.max(...D.players.map(p=>p.points[0])).toFixed(1)} points expected</span></div>${dead}</div>`;
+if(S&&S.money&&S.money.when){const m=S.money;$("money").innerHTML=`<div class="box chip" role="status" style="margin-top:14px;border-left:5px solid #f0a020"><b>${m.sure?"Price warning":"Possible price warning"}: ${m.sure?"make":"you may need to make"} ${m.chip?`your ${esc(m.chip)} changes`:"this move"} before ${local(m.when).replace(/\.$/,"")}</b><p style="margin:6px 0 0">${["rise","fall"].map(k=>[k,m.moves.filter(x=>x[1]===k).map(x=>x[0])]).filter(x=>x[1].length).map(([k,l])=>`${and(l)} ${l.length>1?"are":"is"} ${m.sure?"expected to":"close to a"} ${k} in price`).join(", and ")}. ${m.sure?"After that you would":"If so, you would"} be about £${m.short.toFixed(1)}m short. ${m.chip?`Going early means deciding before the final team news, and a ${esc(m.chip)} cannot be cancelled. If you would rather wait, swap one bench player for a cheaper one.`:"Going early means deciding before the final team news, so only do it if you are sure."}</p></div>`}
+if(!S)$("band").innerHTML=`<div class="band"><div><span>Rankings for every player</span><div class="big">Add your team ID for your own advice</div><span>Transfers, captain, line-up and chips</span></div><div><span>Top pick this week</span><div class="big">${esc(D.players.reduce((a,b)=>b.points[0]>a.points[0]?b:a).name)}</div><span>${Math.max(...D.players.map(p=>p.points[0])).toFixed(1)} points expected</span></div>${dead}</div>`;
 const chipCard=(c,open)=>{const f=x=>x.toFixed(1),two=c.rows.some(x=>x[0]),long=c.span>1;return `<div class="chip box"><div class="top"><b>${esc(c.name)}</b><span class="${c.now?"tag":"soft"}">${esc(c.verdict)}</span></div>
 <p>${esc(c.reason)}${c.now?"":` Use by gameweek ${c.expires}.`}</p>
 <div class="vs"><div><span>Without it</span><span class="big">${f(c.without)}</span></div><div><span>With it</span><span class="big">${f(c.with_)}</span></div><div><span>Difference</span><span class="big">${c.gain>0?"+":""}${f(c.gain)}</span></div></div>
@@ -2189,7 +2227,7 @@ const shirt=p=>{const[a,b]=p.pos==="GKP"?["#8b7bc4","#8b7bc4"]:KIT[p.team]||["#8
 const pl=(p,b)=>`<li class="pl">${shirt(p)}${!b&&p.name===S.lineup.captain?'<span class="arm" title="Captain">C</span>':!b&&p.name===S.lineup.vice?'<span class="arm vice" title="Vice-captain">V</span>':""}${p.news?`<span class="arm flag" tabindex="0" data-tip="${esc(p.news)}">!</span>`:""}<b>${esc(p.name)}</b><i>${p.games.length?p.games.map(g=>`${esc(g[0])} (${g[1]})`).join(", "):"Blank"}</i><small style="color:inherit;font-size:13px">${p.pts.toFixed(1)}</small></li>`;
 if(S){const c=S.choice,L=S.lineup,cap=L.captains,lead=cap.reduce((a,b)=>b.owned>=20&&b.pts>=cap[0].pts-1?(a&&a.pts>=b.pts?a:b):a,null)||cap[0],bold=cap.filter(p=>p.owned<20&&p.pts>=cap[0].pts-1.5).sort((a,b)=>b.haul-a.haul)[0];
 $("t-team").innerHTML=`<div class="home"><section style="grid-area:why"><h2>Why</h2>${S.why.map(x=>`<p><b>${esc(x[0])}:</b> ${say(x[1])}</p>`).join("")}
-${S.chip?`<p>${S.chip==="Wildcard"||S.chip==="Free Hit"?"The new squad is on the pitch here. ":""}A chip cannot be taken back once the deadline passes, so check the team news and that you agree first.</p>${S.chips.filter(c=>c.now).map(c=>chipCard(c,1)).join("")}`:""}
+${S.chip?`<p>${S.chip==="Wildcard"||S.chip==="Free Hit"?"The new squad is on the pitch here. ":""}A chip cannot be taken back once the deadline passes, so check the team news and that you agree first.${(S.chip==="Wildcard"||S.chip==="Free Hit")&&S.money?` All the changes together leave you <b>£${S.money.spare.toFixed(1)}m</b> spare${S.money.spare<.3?", so if you swap anyone, pick someone at the same price or cheaper":""}.`:""}</p>${S.chips.filter(c=>c.now).map(c=>chipCard(c,1)).join("")}`:""}
 <h2 style="margin-top:22px">Team news</h2>${S.bulletins.length?`<ul style="margin:0;padding-left:20px">${S.bulletins.map(x=>`<li style="margin-bottom:7px"><b>${esc(x.name)}</b>${x.mine?"":" (suggested)"}: ${esc(x.news)}<small>${x.when?"Reported "+local(x.when).replace(/\.$/,"")+". ":""}${x.chance>0?`Treated as ${x.chance}% likely to play a normal match. `:""}${x.link?`<a href="${esc(x.link)}" target="_blank" rel="noopener">Read the source</a>`:""}</small></li>`).join("")}</ul>`:'<p class="soft">No injury, ban or fitness flags in your squad.</p>'}
 ${S.watch.length?`<h2 style="margin-top:22px">Price watch</h2><p class="soft">From FPL's own predictor. It is a guide, not a guarantee.</p><ul style="margin:0;padding-left:20px">${S.watch.map(x=>`<li><b>${esc(x.name)}</b> ${x.sure?"expected to":"close to a"} ${x.up?"rise":"fall"}, ${local(x.when)}</li>`).join("")}</ul>`:""}</section>
 <section style="grid-area:pitch"><h2>Your line-up: about ${L.total.toFixed(0)} points</h2>${c||S.chip?'<p class="soft">This is your team after following the advice.</p>':""}
