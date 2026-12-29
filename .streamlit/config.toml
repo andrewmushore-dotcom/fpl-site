@@ -1,0 +1,9 @@
+# Colours of The Backroom. Everyone starts in light mode; dark mode is the switch at the top left.
+[theme]
+base = "light"
+font = "Figtree:https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&display=swap"
+primaryColor = "#0a5c63"
+backgroundColor = "#faf6ee"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#10302f"
+borderColor = "#e4dccd"
