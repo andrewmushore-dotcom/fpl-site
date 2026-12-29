@@ -10,27 +10,46 @@ from PIL import Image
 
 import fpl_assistant as fpl
 
-LOGO = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="13" fill="#16223b"/><path d="M36 51h11l8 13H36z" fill="#ffc93c" opacity=".35"/><path d="M18 11h29v40H18z" fill="#ffc93c"/><path d="M18 11l18 7v41l-18-8z" fill="#fff"/><circle cx="31.5" cy="38" r="2.6" fill="#16223b"/></svg>'''
+LOGO = '''<svg viewBox="0 0 96 96" xmlns="http://www.w3.org/2000/svg"><rect width="96" height="96" rx="21" fill="#0A4A50"/><rect x="17" y="15" width="62" height="70" rx="10" fill="#fff"/><g fill="none" stroke="#0A4A50" stroke-linecap="round" stroke-linejoin="round"><g stroke="#9DB8B7" stroke-width="2.7" stroke-linecap="butt"><path d="M25 15V48H71V15"/><path d="M38 48C40 58 56 58 58 48"/></g><path d="M31 60C31 45 36 35.8 56 35.8" stroke="#fff" stroke-width="9.5" stroke-linecap="butt"/><path d="M31 59.5C31 44 37 35.8 56 35.8M51 30.3 57.5 35.8 51 41.3" stroke-width="5"/><circle cx="31" cy="72.5" r="7.6" fill="#D8372F" stroke="none"/><circle cx="61" cy="62" r="7.6" fill="#2563C9" stroke="none"/></g><rect x="30" y="7" width="36" height="20" rx="8" fill="#0A4A50"/><rect x="34" y="10" width="28" height="13" rx="5" fill="#FFB054"/></svg>'''
+# The chalk texture and the chalk move in the header. Drawn in code, so there is nothing to download.
+GRAIN = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.55' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1.6 -.62'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='.16'/%3E%3C/svg%3E"
+PLAY = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 620 176'%3E%3Cdefs%3E%3Cfilter id='ck' x='-5%25' y='-5%25' width='110%25' height='110%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.55' numOctaves='2' result='n'/%3E%3CfeDisplacementMap in='SourceGraphic' in2='n' scale='3' result='d'/%3E%3CfeColorMatrix in='n' values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 -5 3.5' result='m'/%3E%3CfeComposite in='d' in2='m' operator='in'/%3E%3C/filter%3E%3C/defs%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round' filter='url(%23ck)' stroke='%23FFF8EC' stroke-width='5.5'%3E%3Cpath opacity='.5' stroke-width='4' d='M618 22H500V154H618M618 56H572V120H618M500 62C470 70 470 106 500 114'/%3E%3Ccircle cx='42' cy='126' r='18'/%3E%3Ccircle cx='206' cy='48' r='18'/%3E%3Ccircle cx='548' cy='88' r='18'/%3E%3Cpath d='M106 42 134 70M134 42 106 70M300 104 328 132M328 104 300 132M416 24 444 52M444 24 416 52'/%3E%3Cpath d='M66 114C98 100 120 126 146 118 170 110 172 90 188 72' stroke-dasharray='13 12'/%3E%3C/g%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round' filter='url(%23ck)' stroke='%23FFB054' stroke-width='6.5'%3E%3Cpath d='M230 40C292 4 352 38 376 72 398 102 440 104 514 92M496 76 517 91 500 109'/%3E%3C/g%3E%3C/svg%3E"
 ICON = (
-        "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"
-        "AJeA0wzUY3MEAAAAAElFTkSuQmCC")
+        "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")
 
 st.set_page_config(page_title="The Backroom", layout="wide",
                    page_icon=Image.open(io.BytesIO(base64.b64decode(ICON))))
@@ -102,18 +121,49 @@ def team_number(text):
     return int(found[1]) if found else None
 
 
-dark = st.context.theme.type == "dark"
+if "dark" not in st.session_state:               # everyone starts in light mode; a bookmarked link remembers dark
+    st.session_state.dark = st.query_params.get("theme") == "dark"
+dark = st.toggle("Dark mode", key="dark")
+if dark:
+    st.query_params["theme"] = "dark"
+elif "theme" in st.query_params:
+    del st.query_params["theme"]
+# Streamlit's own boxes, coloured here so they match in both modes whatever the visitor's device is set to.
+page, card, ink, soft, line, edge = (("#0c2224", "#143033", "#f6f1e6", "#b9c4bf", "#2f4d4f", "#4d6b6c") if dark else
+                                     ("#faf6ee", "#ffffff", "#10302f", "#5c6460", "#e4dccd", "#cfc5b2"))
+INPUTS = ".stApp :is([data-testid=stTextInputRootElement],[data-testid=stTextAreaRootElement])"
+BOXES = f""".stApp{{background:{page};color:{ink};color-scheme:{"dark" if dark else "light"}}}
+.stApp :is(p,label,input,textarea,button){{font-family:Figtree,"Source Sans",sans-serif}}
+.stApp :is([data-testid=stExpander],[data-testid=stWidgetLabel],[data-testid=stSpinner],[data-testid=stAlertContainer]) *{{color:{ink}}}
+.stApp [data-testid=stTooltipIcon] svg{{stroke:{soft}}}
+.stApp [data-testid=stExpander] *{{border-color:{line}}}.stApp [data-testid=stExpander] :is(details,summary){{border-color:{line}!important;background:{card}}}
+{INPUTS},{INPUTS} *{{background-color:{page if dark else card}}}{INPUTS}{{border-color:{edge};overflow:hidden}}
+{INPUTS}:focus-within{{border-color:{"#ffb054" if dark else "#0a5c63"}}}
+.stApp :is(input,textarea){{caret-color:{ink};-webkit-text-fill-color:{ink}}}.stApp :is(input,textarea)::placeholder{{color:{soft};-webkit-text-fill-color:{soft}}}
+.stApp [data-testid=stCaptionContainer],.stApp [data-testid=stCaptionContainer] *{{color:{soft};opacity:1}}
+.stApp [data-testid=stAlertContainer]{{background:{card};border:1px solid {edge};border-left:5px solid #ffb054}}"""
 st.html(f"""<style>
-@import url("https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700&family=Barlow&display=swap");
-.block-container{{padding-top:4.6rem;padding-bottom:2rem;max-width:1240px}}
-{"" if dark else ".stApp,[data-testid=stHeader]{background:#f3f5f9}[data-testid=stExpander] details{background:#fff}"}
-[data-testid=stFormSubmitButton] button{{background:#2456b8;border-color:#2456b8;color:#fff}}
-.brand{{display:flex;align-items:center;gap:14px;color:{"#fff" if dark else "#16223b"}}}
-.brand img{{width:54px;height:54px}}
-.brand b{{display:block;font:700 38px/1 "Barlow Condensed","Arial Narrow",sans-serif}}
-.brand span{{font:400 15px/1.3 Barlow,sans-serif;opacity:.75}}
-</style><div class="brand"><img alt="" src="data:image/svg+xml;base64,{base64.b64encode(LOGO.encode()).decode()}">
-<div><b role="heading" aria-level="1">The Backroom</b><span>Your Fantasy Premier League support staff</span></div></div>""")
+@import url("https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&family=Patua+One&display=swap");
+.block-container{{padding-top:0;padding-bottom:2rem;max-width:1240px}}
+.stApp{{overflow-x:clip}}
+{BOXES}
+.st-key-dark{{position:fixed;top:18px;left:max(1rem,calc(50vw - 540px));z-index:999991;width:auto!important}}.st-key-dark [data-testid=stWidgetLabel] *{{color:#fff8ec!important;font-size:14px}}
+.st-key-dark label>div:first-of-type{{box-shadow:0 0 0 1px #ffffff66}}.st-key-dark label:has(input:checked)>div:first-of-type{{background:#ffb054}}
+[data-testid=stHeader]{{background:url("{GRAIN}"),#0a4a50}}[data-testid=stHeader] *{{color:#fff8ec}}
+[data-testid=stExpander] details{{border-radius:14px;overflow:hidden}}
+[data-testid=stFormSubmitButton] button{{background:{"#ffb054" if dark else "#0a4a50"};border:0;border-radius:99px;padding:.65rem 1.4rem}}
+.stApp [data-testid=stFormSubmitButton] button[kind] *{{color:{"#10302f" if dark else "#fff"};font-weight:700}}
+.brand{{position:relative;isolation:isolate;margin-top:3.75rem;padding:2px 0 24px}}
+.brand::before{{content:"";position:absolute;z-index:-1;inset:-1px calc(50% - 50vw) 0;border-bottom:5px solid #ffb054;
+background:url("{GRAIN}"),radial-gradient(50% 60% at 24% 66%,#ffffff14,#0000),radial-gradient(45% 60% at 78% 66%,#ffffff14,#0000),#0a4a50}}
+.brand>div{{display:flex;align-items:center;gap:15px;min-height:104px;background:url("{PLAY}") right center/auto 116px no-repeat;color:#fff}}
+.brand img{{width:64px;height:64px;border-radius:15px;box-shadow:0 0 0 1px #ffffff3d}}
+.brand b{{display:block;font:400 40px/1.05 "Patua One",Georgia,serif;color:#fff8ec}}
+.brand span{{display:block;font:400 16px/1.3 Figtree,sans-serif;margin-top:3px}}
+@media(max-width:760px){{.brand{{padding:6px 0 16px}}.brand>div{{align-items:flex-start;min-height:176px;background-position:center bottom;background-size:min(100%,360px) auto}}
+.brand img{{width:52px;height:52px;border-radius:12px}}.brand b{{font-size:31px}}.brand span{{font-size:14px}}}}
+</style><div class="brand"><div><img alt="" src="data:image/svg+xml;base64,{base64.b64encode(LOGO.encode()).decode()}">
+<div><b role="heading" aria-level="1">The Backroom</b><span>Your Fantasy Premier League support staff</span></div></div></div>""")
 
 if "team_text" not in st.session_state:          # a bookmarked link carries the team ID
     st.session_state.team_text = st.query_params.get("team", "")
