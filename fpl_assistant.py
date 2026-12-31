@@ -2088,6 +2088,24 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
     table = [dict(team=teams[t], att=round((model.att[t] - 1) * 100), dfn=round((model.dfn[t] - 1) * 100),
                   ra=ra[t], rd=rd[t], soft=soft_spots(t)) for t in sorted(teams, key=lambda t: ra[t] + rd[t])]
 
+    # Fixture ticker: what each team should score and keep out, and how kind each opponent is.
+    # Ranking by forecast beat ranking by easy fixtures in each of the last three full seasons.
+    ticker = []
+    for t in teams:
+        row = dict(team=teams[t], goals=0.0, clean=0.0, games=[])
+        for w in weeks:
+            cell = []
+            for f in model.games.get((t, w), []):
+                home = f["team_h"] == t
+                scored, conceded = model.score(f) if home else model.score(f)[::-1]
+                row["goals"] += scored
+                row["clean"] += math.exp(-conceded)
+                cell.append([teams[f["team_a"] if home else f["team_h"]], "H" if home else "A",
+                             round(math.log(scored / (model.avg * model.att[t])), 3),
+                             round(-math.log(conceded / (model.avg * model.dfn[t])), 3)])
+            row["games"].append(cell)
+        ticker.append(dict(row, goals=round(row["goals"], 2), clean=round(row["clean"], 2)))
+
     def signals(pid):
         out = [recent_trend(pid, live)]
         if seen:
@@ -2126,7 +2144,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
     print("Testing it on past gameweeks...")
     return dict(weeks=weeks, deadline=upcoming[0]["deadline_time"],
                 made=today.isoformat(), players=rows, squad=squad,
-                problems=problems, health=health, matches=matches, table=table, odds=len(odds),
+                problems=problems, health=health, matches=matches, ticker=ticker, table=table, odds=len(odds),
                 playing=next((e["id"] for e in data["events"] if e["is_current"] and e["id"] not in live), None),
                 test=test or backtest(data, fixtures, live, last))
 
@@ -2182,6 +2200,8 @@ th button{all:unset;cursor:pointer}th[aria-sort]{color:var(--ink);font-weight:60
 .weeks{list-style:none;margin:14px 0 34px;padding:0}.weeks li{display:grid;grid-template-columns:62px minmax(0,1fr) auto;gap:4px 14px;padding:13px 16px}
 .weeks li+li{border-top:1px solid var(--line)}.weeks .big{font-size:24px;line-height:1.1}.weeks li:first-child{box-shadow:inset 4px 0 var(--accent)}
 .weeks .r{text-align:right}details summary{cursor:pointer;color:var(--accent);font-size:14px;font-weight:600}
+.seg{display:flex;gap:8px;margin:12px 0}.seg button{all:unset;box-sizing:border-box;cursor:pointer;font:600 15px/1 Figtree,sans-serif;color:var(--soft);padding:13px 18px;border-radius:99px;background:var(--card);box-shadow:inset 0 0 0 1px var(--line)}.seg button:hover{color:var(--ink)}.seg button[aria-pressed=true]{color:var(--tabt);background:var(--tab);box-shadow:none;font-weight:700}
+.tick th,.tick td{padding:7px 5px;text-align:center;vertical-align:middle}.tick :is(th,td):first-child{text-align:left;padding-left:14px}.tick :is(th,td):last-child{padding-right:14px}.tick .fx{display:block;min-width:0;margin:0;padding:6px 2px;border-radius:9px;line-height:1.2}.tick .fx+.fx{margin-top:3px}.tick .num{font-size:17px}.key{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:14px;color:var(--soft);margin:10px 0 0}.key .fx{margin:0;min-width:26px;height:16px}
 .chips{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:18px 24px}.chips{align-items:start}.chip{padding:14px 16px}.chip p{margin:0 0 9px}.chip .top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:18px;margin-bottom:4px}.chip .top span{font-size:16px}.vs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:6px 0}.vs span{display:block;font-size:14px;color:var(--soft)}.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:26px 36px}.vs.live{grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px 18px}.vs.four{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}.vs .big{font-size:26px;line-height:1.15;color:var(--ink)}.chip table{margin:6px 0 8px}.chip td,.chip th{padding:6px 5px}.chip details{margin-top:4px}
 .controls{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0 14px}.controls label{flex:1 1 118px;min-width:0}.controls label:nth-child(2){flex:1.4 1 172px}.controls label:last-child{flex:1.3 1 150px}.controls ::placeholder{color:var(--soft);opacity:1}label{display:grid;gap:3px;font-size:14px;color:var(--soft)}
 select,input{font:inherit;font-size:16px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 11px;height:44px;width:100%;min-width:0}
@@ -2193,7 +2213,7 @@ dt{font-size:14px;color:var(--soft)}dd{margin:0;font-weight:600}
 .game .s{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:baseline}.game .s>:first-child{text-align:right}.game .big{font-size:26px;line-height:1.1}
 .game small{text-align:center;margin-top:3px}section+section{margin-top:0}.gap{margin-top:34px}
 @media(max-width:760px){.home{display:block}.home>*{margin-bottom:30px}.band{grid-template-columns:1fr 1fr}.band>div{padding:13px 15px}.band>div:first-child{grid-column:1/-1;border-bottom:1px solid var(--line)}.band>div:nth-child(2){border-left:0}.band .big{font-size:23px}
-.tabs button{padding:14px 13px;margin-right:6px}.wide{display:none}th,td{padding:9px 7px}.weeks li{grid-template-columns:44px minmax(0,1fr) auto;padding:13px 11px;gap:4px 10px}
+.tabs button{padding:14px 13px;margin-right:6px}.tick th,.tick td{padding:6px 2px}.tick :is(th,td):first-child{padding-left:9px}.tick :is(th,td):last-child{padding-right:9px}.tick th{font-size:12px}.tick .fx{font-size:12px;padding:5px 0}.tick .num{font-size:15px}.wide{display:none}th,td{padding:9px 7px}.weeks li{grid-template-columns:44px minmax(0,1fr) auto;padding:13px 11px;gap:4px 10px}
 main{padding:14px 12px 40px}.pl svg{width:38px;height:35px}.pl{padding:0 1.5px}.pl b{font-size:12px;letter-spacing:-.03em}.pl i{font-size:11.5px}.pitch{padding:20px 4px 8px}.plate{padding:3px 1px 4px}.pl .long{font-size:11px;letter-spacing:-.045em;line-height:1.47}ul:has(li:nth-child(5)) .long{font-size:10px;line-height:1.62}}
 </style></head><body><main><h1>The Backroom</h1>
 <div id="notes"></div><div id="band"></div><div id="money"></div>
@@ -2216,6 +2236,7 @@ const TIPS={"Live points":"Points scored so far, with the captain doubled. Bonus
 
 "Est. points":"How many points the app expects, over the gameweeks chosen in Look ahead or for that week of the plan.",
 "Next week":"Expected points in the next gameweek only.",
+"Goals":"Goals this team is expected to score over the gameweeks shown.","Clean sheets":"How many matches this team is expected to finish without conceding over the gameweeks shown.",
 "10+ chance":"The chance of scoring 10 or more points next gameweek, before any captain doubling. A big score, often called a haul.",
 "2 or less":"The chance of scoring 2 points or fewer next gameweek, including not playing at all. Often called a blank.",
 "Points per £m":"Expected points divided by price. It flatters cheap players, so use it for bench and budget picks.",
@@ -2345,8 +2366,19 @@ $("sort").oninput=()=>{key=$("sort").value;dir=key==="name"||key==="blank"?1:-1;
 const sp=(a,n)=>{const w=a.filter(x=>Math.abs(x[1])>=6).map(x=>`${x[1]>0?"soft":"tough"} on ${x[0]}`);return w.length?`${n} ${w.join(", ")}`.trim():""},sg=x=>(x>0?"+":"")+x+"%",T=D.test;
 $("t-games").innerHTML=`<h2>Gameweek ${W[0]} matches</h2><p class="soft">The big numbers are <span class="t">Expected goals</span>. ${D.odds?`Uses bookmaker odds for ${D.odds} of ${D.matches.length} matches.`:"Bookmaker odds are not out yet, so this uses the model alone. They usually appear on Friday afternoon UK time for weekend games and Tuesday for midweek ones."}</p>
 <div class="games">${D.matches.map(m=>`<div class="game"><div class="s"><b>${m.home}</b><span class="big">${m.hg.toFixed(1)} – ${m.ag.toFixed(1)}</span><b>${m.away}</b></div><small>Clean sheet: ${m.home} ${m.hcs}%, ${m.away} ${m.acs}%</small>${[sp(m.hs,m.home),sp(m.as_,m.away)].filter(Boolean).map(x=>`<small>${x}</small>`).join("")}</div>`).join("")}</div>
-<h2>Team strengths and weaknesses</h2><p class="soft">Compared with an average team, adjusted for who they have played.</p><div class="box"><table><thead><tr><th class="l">Team</th><th>Chances created</th><th>Chances conceded</th><th class="l">Weak and strong spots</th></tr></thead><tbody>${D.table.map(t=>`<tr><td class="l"><b>${t.team}</b></td><td>${sg(t.att)} (${t.ra})</td><td>${sg(t.dfn)} (${t.rd})</td><td class="l">${sp(t.soft,"").replace(/^./,c=>c.toUpperCase())||"–"}</td></tr>`).join("")}</tbody></table></div>
+<h2>Best runs of fixtures</h2><p class="soft">Teams ranked by what they should do over gameweeks ${W[0]} to ${W[W.length-1]}, not only by who they play. A weak team with easy games is still a weak team.</p><div class="seg" id="tkb" role="group" aria-label="Rank teams by"><button data-k="goals">Attack</button><button data-k="clean">Defence</button><button data-k="both">Both</button></div><div id="tk"></div>
+<h2 class="gap">Team strengths and weaknesses</h2><p class="soft">Compared with an average team, adjusted for who they have played.</p><div class="box"><table><thead><tr><th class="l">Team</th><th>Chances created</th><th>Chances conceded</th><th class="l">Weak and strong spots</th></tr></thead><tbody>${D.table.map(t=>`<tr><td class="l"><b>${t.team}</b></td><td>${sg(t.att)} (${t.ra})</td><td>${sg(t.dfn)} (${t.rd})</td><td class="l">${sp(t.soft,"").replace(/^./,c=>c.toUpperCase())||"–"}</td></tr>`).join("")}</tbody></table></div>
 <h2 class="gap">How it would have done</h2>${T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="box" style="max-width:760px"><table><thead><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr></thead><tbody>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</tbody></table></div><p class="soft" style="margin-top:9px">Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>"}`;
+/* fixture ticker */
+let tkK="goals",tkAll=false;const tkZ=k=>{const v=D.ticker.map(t=>t[k]),m=v.reduce((a,b)=>a+b)/v.length,d=Math.sqrt(v.reduce((a,b)=>a+(b-m)**2,0)/v.length)||1;return t=>(t[k]-m)/d},tkG=tkZ("goals"),tkC=tkZ("clean");
+const tkD=x=>x>=.18?1:x>=.06?2:x>-.06?3:x>-.18?4:5,tkW=["","very easy","easy","average","hard","very hard"];
+function tick(){const by={goals:tkG,clean:tkC,both:t=>tkG(t)+tkC(t)}[tkK],rows=[...D.ticker].sort((a,b)=>by(b)-by(a)).slice(0,tkAll?99:6),ease=g=>tkK==="goals"?g[2]:tkK==="clean"?g[3]:(g[2]+g[3])/2;
+document.querySelectorAll("#tkb button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.k===tkK));
+$("tk").innerHTML=`<div class="box"><table class="tick"><thead><tr><th>Team</th>${W.map(w=>`<th>GW${w}</th>`).join("")}${tkK==="clean"?"":"<th>Goals</th>"}${tkK==="goals"?"":'<th data-k="Clean sheets">Clean<br>sheets</th>'}</tr></thead><tbody>${rows.map(t=>`<tr><td><b>${esc(t.team)}</b></td>${t.games.map(c=>`<td>${c.length?c.map(g=>{const d=tkD(ease(g));return`<span class="fx d${d}" title="${tkW[d]}">${esc(g[0])}<br>${g[1]}</span>`}).join(""):'<span class="fx">–</span>'}</td>`).join("")}${tkK==="clean"?"":`<td class="num">${t.goals.toFixed(1)}</td>`}${tkK==="goals"?"":`<td class="num">${t.clean.toFixed(1)}</td>`}</tr>`).join("")}</tbody></table></div>
+<p class="key">Easy ${[1,2,3,4,5].map(d=>`<span class="fx d${d}"></span>`).join("")} Hard <span style="margin-left:10px">H is home, A is away, – is no match.</span></p><button class="act" id="tkm">${tkAll?"Show the top six":"Show all "+D.ticker.length+" teams"}</button>
+<p class="soft" style="margin-top:14px">Transfer advice already counts these fixtures, so use this to choose between close options. Later gameweeks are less certain${D.odds?`, because bookmaker odds only cover gameweek ${W[0]}`:""}.</p>`;
+$("tkm").onclick=()=>{tkAll=!tkAll;tick();$("tkm").focus()};tips($("tk"))}
+$("tkb").onclick=e=>{const b=e.target.closest("button");if(b){tkK=b.dataset.k;tick()}};
 const H=D.health,faults=H.filter(x=>x[1]==="bad").length,later=H.filter(x=>x[1]==="wait").length;
 $("check").innerHTML=`<details class="gap"${faults?" open":""}><summary>Data check: ${faults?`${faults} problem${faults>1?"s":""}`:later?`no problems, ${later} still waiting`:"all good"}</summary><p class="soft">Every source is checked each time the data refreshes. Nothing needs uploading.</p><div class="box" style="max-width:760px"><table><tbody>${H.map(x=>`<tr><td class="l"><b>${esc(x[0])}</b><small>${say(x[2])}</small></td><td class="${x[1]==="bad"?"news":x[1]==="ok"?"tag":"soft"}">${{ok:"Good",wait:"Waiting",bad:"Problem"}[x[1]]}</td></tr>`).join("")}</tbody></table></div></details>`;
 /* tabs */
@@ -2355,7 +2387,7 @@ bar.innerHTML=tabs.map(([k,t])=>`<button role="tab" id="b-${k}" aria-controls="t
 function go(k){["team","live","plan","report","players","games"].forEach(x=>{$("t-"+x).hidden=x!==k;const b=$("b-"+x);if(b){b.setAttribute("aria-selected",x===k);b.tabIndex=x===k?0:-1}});hideTip()}
 bar.onclick=e=>{const b=e.target.closest("button");if(b)go(b.id.slice(2))};
 bar.onkeydown=e=>{const d={ArrowRight:1,ArrowLeft:-1}[e.key];if(!d)return;const i=tabs.findIndex(t=>"b-"+t[0]===document.activeElement.id),t=tabs[(i+d+tabs.length)%tabs.length][0];go(t);$("b-"+t).focus()};
-tabs.forEach(([k])=>$("t-"+k).setAttribute("aria-labelledby","b-"+k));go(tabs.find(t=>t[0]!=="live")[0]);tips(document);
+tabs.forEach(([k])=>$("t-"+k).setAttribute("aria-labelledby","b-"+k));go(tabs.find(t=>t[0]!=="live")[0]);tick();tips(document);
 </script></body></html>"""
 
 
