@@ -267,12 +267,20 @@ def goals_from_odds(home, draw, away, over, under):
     return total * lo, total * (1 - lo)
 
 
+ODDS_STATE = {}            # what happened the last time the odds were downloaded, for the data check
+
+
 def load_odds(teams, fixtures, gw):
     """Bookmaker odds from football-data.co.uk: free, no account. Usually out on Friday
     afternoon UK time for weekends and Tuesday for midweek. {} if not published yet."""
     try:
         text = fetch_text(ODDS_FEED)
-    except Exception:
+        if "HomeTeam" not in text[:2000]:
+            raise ValueError("not the odds file")
+    except Exception as problem:
+        print("ODDS", type(problem).__name__, problem)
+        ODDS_STATE.clear()
+        ODDS_STATE.update(read=False)
         return {}
     games = {(f["team_h"], f["team_a"]): f["id"] for f in fixtures if f["event"] == gw}
     ids = {t["name"]: t["id"] for t in teams}
@@ -280,17 +288,48 @@ def load_odds(teams, fixtures, gw):
         first = t["name"].split()[0]
         if sum(u["name"].split()[0] == first for u in teams) == 1:
             ids.setdefault(first, t["id"])
-    out = {}
+    out, days, unknown = {}, [], set()
     for x in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))):
         if (x.get("Div") or "").strip("\ufeffï»¿") != "E0":
             continue
         pair = tuple(ids.get(ODDS_NAMES.get(x[k], x[k])) for k in ("HomeTeam", "AwayTeam"))
+        unknown |= {x[k] for k, i in zip(("HomeTeam", "AwayTeam"), pair) if i is None}
+        days.append(x.get("Date") or "")
         for maker in ("Avg", "B365", "Max"):
             o = [num(x.get(maker + k)) for k in ("H", "D", "A", ">2.5", "<2.5")]
             if pair in games and min(o) > 1:
                 out[games[pair]] = goals_from_odds(*o)
                 break
+    ODDS_STATE.clear()
+    ODDS_STATE.update(read=True, listed=len(days), days=days, unknown=sorted(unknown))
     return out
+
+
+def odds_report(odds, games):
+    """The odds line of the data check: working, not published yet, or broken."""
+    name, usual = "Bookmaker odds (football-data.co.uk)", ("New odds usually appear by 5 PM UK time on Friday for "
+                                                          "weekends and 1 PM on Tuesday for midweek.")
+    if odds and len(odds) >= games * 0.7:
+        return [name, "ok", f"{len(odds)} of {games} matches."]
+    if ODDS_STATE.get("read") is False:
+        return [name, "bad", "The file could not be read, so estimates use the model alone."]
+    if ODDS_STATE.get("unknown"):
+        return [name, "bad", f"Some club names were not recognised: {', '.join(ODDS_STATE['unknown'])}."]
+    if odds:
+        return [name, "wait", f"Only {len(odds)} of {games} matches so far. {usual}"]
+    n, when = ODDS_STATE.get("listed", 0), []
+    for d in ODDS_STATE.get("days", []):
+        for style in ("%d/%m/%Y", "%d/%m/%y"):
+            try:
+                when.append(datetime.strptime(d, style))
+                break
+            except ValueError:
+                pass
+    if n and when:
+        a, b = (f"{x.day} {x:%B}" for x in (min(when), max(when)))
+        return [name, "wait", f"The source is working. It still lists the {n} matches from {a}{'' if a == b else ' to ' + b}, "
+                              f"not this gameweek's. {usual}"]
+    return [name, "wait", f"Not out yet for this gameweek. {usual}"]
 
 
 def load_last_season(events):
@@ -1850,9 +1889,7 @@ def check_sources(data, fixtures, live, last, eye, odds, gw):
     out.append(["Last season (vaastav FPL archive)", "ok" if known >= 200 else "bad",
                 f"Matched to {known} current players." if known else "Not available, so it is left out."])
     games = sum(f["event"] == gw for f in fixtures)
-    out.append(["Bookmaker odds (football-data.co.uk)", "ok" if odds and len(odds) >= games * 0.7 else "wait",
-                f"{len(odds)} of {games} matches." if odds else
-                "Not out yet for this gameweek. They usually appear on Friday for weekends and Tuesday for midweek."])
+    out.append(odds_report(odds, games))
     stamp = ((data.get("game_config") or {}).get("status") or {}).get("price_change_last_updated")
     if stamp:
         old = (datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds() / 3600
