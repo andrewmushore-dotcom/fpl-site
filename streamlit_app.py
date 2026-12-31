@@ -10,46 +10,51 @@ from PIL import Image
 
 import fpl_assistant as fpl
 
-LOGO = '''<svg viewBox="0 0 96 96" xmlns="http://www.w3.org/2000/svg"><rect width="96" height="96" rx="21" fill="#0A4A50"/><rect x="17" y="15" width="62" height="70" rx="10" fill="#fff"/><g fill="none" stroke="#0A4A50" stroke-linecap="round" stroke-linejoin="round"><g stroke="#9DB8B7" stroke-width="2.7" stroke-linecap="butt"><path d="M25 15V48H71V15"/><path d="M38 48C40 58 56 58 58 48"/></g><path d="M31 60C31 45 36 35.8 56 35.8" stroke="#fff" stroke-width="9.5" stroke-linecap="butt"/><path d="M31 59.5C31 44 37 35.8 56 35.8M51 30.3 57.5 35.8 51 41.3" stroke-width="5"/><circle cx="31" cy="72.5" r="7.6" fill="#D8372F" stroke="none"/><circle cx="61" cy="62" r="7.6" fill="#2563C9" stroke="none"/></g><rect x="30" y="7" width="36" height="20" rx="8" fill="#0A4A50"/><rect x="34" y="10" width="28" height="13" rx="5" fill="#FFB054"/></svg>'''
-# The chalk texture and the chalk move in the header. Drawn in code, so there is nothing to download.
+LOGO = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 607 524"><path fill="#FFF8EC" fill-rule="evenodd" d="M2 307V65H67.1Q93.4 65 105.3 77.9Q117.3 90.7 117.3 120.3V130.9Q117.3 147.9 111.2 158.5Q105.1 169.1 92.7 172.4Q108.9 176.5 114.5 191.7Q120 206.9 120 228.8Q120 252.3 115.6 269.9Q111.3 287.5 99.8 297.2Q88.3 307 67.1 307ZM49 156.2H58.8Q65.5 156.2 67.4 150.9Q69.3 145.7 69.3 138.4V114.1Q69.3 102.4 59.1 102.4H49ZM53.8 264.4Q72.5 264.4 72.5 246.5V216.2Q72.5 205.9 69.4 200Q66.3 194 57.9 194H49V264.1Q52 264.4 53.8 264.4ZM130 307 153.3 65H235.1L258 307H212.4L208.9 267.9H179.9L176.9 307ZM183.3 229.3H205.2L194.7 106.2H192.5ZM333.1 309.2Q306.9 309.2 291 292.8Q275 276.5 275 247.1V135.4Q275 100.2 288.9 81.5Q302.8 62.8 334.2 62.8Q351.4 62.8 364.7 69.1Q378.1 75.4 385.8 88Q393.5 100.6 393.5 119.7V161.5H345.5V125.8Q345.5 114.9 342.7 111.1Q340 107.3 334.2 107.3Q327.5 107.3 325.2 112.2Q322.8 117.1 322.8 125.2V246.4Q322.8 256.4 325.8 260.5Q328.7 264.6 334.2 264.6Q340.4 264.6 342.9 259.6Q345.5 254.5 345.5 246.4V202.8H394V248.6Q394 280.5 378 294.8Q361.9 309.2 333.1 309.2ZM411 64.5H465V166L550.5 307.5H493L465 249V307.5H411ZM0 523V333H57.8Q72.2 333 79.6 339.6Q87 346.3 89.5 358.2Q92 370.1 92 386.2Q92 401.8 88.1 411.1Q84.2 420.3 73.4 423.9Q82.3 425.7 85.8 432.8Q89.4 439.9 89.4 451.1V523H52.3V448.6Q52.3 440.3 48.9 438.3Q45.6 436.3 38.1 436.3V523ZM38.3 403.4H47.4Q55.2 403.4 55.2 386.2Q55.2 375.1 53.5 371.6Q51.8 368.2 47.1 368.2H38.3ZM167 322C205.1 322 235 358.1 235 404V441C235 486.9 205.1 523 167 523C128.9 523 99 486.9 99 441V404C99 358.1 128.9 322 167 322ZM167 361C183 361 195.5 373.8 195.5 390V455C195.5 471.2 183 484 167 484C151 484 138.5 471.2 138.5 455V390C138.5 373.8 151 361 167 361ZM306 322C344.1 322 374 358.1 374 404V441C374 486.9 344.1 523 306 523C267.9 523 238 486.9 238 441V404C238 358.1 267.9 322 306 322ZM306 361C322 361 334.5 373.8 334.5 390V455C334.5 471.2 322 484 306 484C290 484 277.5 471.2 277.5 455V390C277.5 373.8 290 361 306 361ZM395 523V333H452.8L468.8 448.8L484.6 333H543V523H508.3V386.1L486.5 523H452.4L429.3 386.1V523Z"/><path fill="#FFB054" d="M498 0H607V109H561V94L490.5 206.5 465 166V158.5L536 46H498Z"/></svg>'''
+# The blackboard texture of the header.
 GRAIN = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.55' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1.6 -.62'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='.16'/%3E%3C/svg%3E"
-PLAY = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 620 176'%3E%3Cdefs%3E%3Cfilter id='ck' x='-5%25' y='-5%25' width='110%25' height='110%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.55' numOctaves='2' result='n'/%3E%3CfeDisplacementMap in='SourceGraphic' in2='n' scale='3' result='d'/%3E%3CfeColorMatrix in='n' values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 -5 3.5' result='m'/%3E%3CfeComposite in='d' in2='m' operator='in'/%3E%3C/filter%3E%3C/defs%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round' filter='url(%23ck)' stroke='%23FFF8EC' stroke-width='5.5'%3E%3Cpath opacity='.5' stroke-width='4' d='M618 22H500V154H618M618 56H572V120H618M500 62C470 70 470 106 500 114'/%3E%3Ccircle cx='42' cy='126' r='18'/%3E%3Ccircle cx='206' cy='48' r='18'/%3E%3Ccircle cx='548' cy='88' r='18'/%3E%3Cpath d='M106 42 134 70M134 42 106 70M300 104 328 132M328 104 300 132M416 24 444 52M444 24 416 52'/%3E%3Cpath d='M66 114C98 100 120 126 146 118 170 110 172 90 188 72' stroke-dasharray='13 12'/%3E%3C/g%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round' filter='url(%23ck)' stroke='%23FFB054' stroke-width='6.5'%3E%3Cpath d='M230 40C292 4 352 38 376 72 398 102 440 104 514 92M496 76 517 91 500 109'/%3E%3C/g%3E%3C/svg%3E"
+# The through ball in the header, for computers and phones. Drawn in code, so there is nothing to download.
+PLAY = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 614 275' fill='none' stroke='%23FFF8EC' stroke-width='4'%3E%3Cg opacity='0.4' stroke-width='3'%3E%3Cpath d='M0 2H595V273H0M97 2V273M97 81A56 56 0 0 1 97 193M595 40H479V235H595M595 85H549V190H595M595 110H612V165H595M479 103C458 120 458 154 479 172'/%3E%3C/g%3E%3Ccircle cx='160' cy='149' r='14'/%3E%3Ccircle cx='299' cy='63' r='14'/%3E%3Ccircle cx='326' cy='164' r='14'/%3E%3Ccircle cx='208' cy='230' r='14'/%3E%3Cpath d='M222 74l20 20m0-20-20 20M382 16l20 20m0-20-20 20M382 116l20 20m0-20-20 20M243 182l20 20m0-20-20 20M382 187l20 20m0-20-20 20M376 237l20 20m0-20-20 20M559 127l20 20m0-20-20 20'/%3E%3Cpath d='M320 63C370 63 420 60 462 56M347 168C385 172 425 163 455 150' stroke-dasharray='10 7'/%3E%3Cpath d='M453 47 467 56 454 65M443 146 459 148 452 163'/%3E%3Cg stroke='%23FFB054' stroke-width='5.6'%3E%3Cpath d='M181 145 511 73M494 63 513 72.500 501 89'/%3E%3C/g%3E%3Ccircle cx='183' cy='166' r='8' fill='%23FFB054' stroke='none'/%3E%3C/svg%3E"
+PLAY_PHONE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='97 0 517 275' fill='none' stroke='%23FFF8EC' stroke-width='6.5'%3E%3Cg opacity='0.4' stroke-width='4.875'%3E%3Cpath d='M0 2H595V273H0M97 2V273M97 81A56 56 0 0 1 97 193M595 40H479V235H595M595 85H549V190H595M595 110H612V165H595M479 103C458 120 458 154 479 172'/%3E%3C/g%3E%3Ccircle cx='160' cy='149' r='16'/%3E%3Ccircle cx='299' cy='63' r='16'/%3E%3Ccircle cx='326' cy='164' r='16'/%3E%3Ccircle cx='208' cy='230' r='16'/%3E%3Cpath d='M222 74l20 20m0-20-20 20M382 16l20 20m0-20-20 20M382 116l20 20m0-20-20 20M243 182l20 20m0-20-20 20M382 187l20 20m0-20-20 20M376 237l20 20m0-20-20 20M559 127l20 20m0-20-20 20'/%3E%3Cpath d='M320 63C370 63 420 60 462 56M347 168C385 172 425 163 455 150' stroke-dasharray='10 7'/%3E%3Cpath d='M453 47 467 56 454 65M443 146 459 148 452 163'/%3E%3Cg stroke='%23FFB054' stroke-width='9.1'%3E%3Cpath d='M181 145 511 73M494 63 513 72.500 501 89'/%3E%3C/g%3E%3Ccircle cx='183' cy='166' r='8' fill='%23FFB054' stroke='none'/%3E%3C/svg%3E"
 ICON = (
-        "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")
+        "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAKy0lEQVR42u2da3AUVRbH/+fOIzMxIYEkzJAFFpCXIySEYRFQEWVB"
+        "ArtAJIo8dH1QKCtauLCIKAIhppAVUVwLawE1S1yeFqKxCrQQxeXhlgkhQFYEKV5rMgMJeZJkeqbvfsB1g5Lw6g6Ze+//S5LpzO3u"
+        "c3597rnd99wmmCGPJ8pmi0gDKAWcXAB3AeQCcReBEqDUqDjnfoB8APeB4Lvwu16gafWbUVRUbfT+yLCWunhjbFH6GAKN48C9RBSh"
+        "3GkkGKgj8E858U1aFfsIx/IqWgQAdk+KB1a2EIR05aZm1UZwLSNQWHjwxgDg8Xa0WXkmgElExJQ/bkh3oQOUo7HQfBQUHG8eALp7"
+        "420OzAP4k0RkV25oESAEAKzQLPxl7Nt3xjQArMneu4ljIxHilNlbZJ5Qygn3B/fn7bjS71iu2PlJ3llE+DsRblKmbpkiQiSAycyd"
+        "WKP7ivcYEwE6dXLYYtq8R6DxysRhFA3A12sVZY/g+PG6awcgObm7DZYNBEpWJg1LCPZrGo1GUd7Jxv6nyezdDmumcn4YdwmgZJuN"
+        "L7mmHMCe1HcBiP6ozBj2EPQid2K97iv+5xUDYElKSWfE3lLmE2Z4cI81od23IX/xocvmALZbU5JhZXsIcCrLiZQPoBZaaJBWVFBw"
+        "0ejul+M9ypbH+Rz1C7uExZFO//gsVn5TdR1dAZzcZnkHQN9Gk0BLb+9YlfSJnA8gxdLbO7ZRABjjC5SZxBZjeOmSAKirX84owNTV"
+        "L3cUuABAb29PdfXLFQXQ29vzJwCsDGOVWeSSjfiInwAgrgCQMAr8CECPHtEA769MIpc4cDe6dm1ltUdEjgIRKZNIFgGI7PbI6JGM"
+        "gwYoc8hKAevDQHArS0jaDXC4GXHEKlPImghyN+MqAsgbAQhuBk4KAHkJcDOAqy5AXgJimarhk1p2VdIluayy58GZO841uvW2Dg4M"
+        "6+pUAIisRV+UX/Jzh5Vw6Jlo4c9fdQGNaN6QWLSPsSoAZFS3OBuevT1G5QBmatbDD8BpN666/I11m1FZXWNIW6vS4mFhpAAwFYCH"
+        "HkDrVsb1se/lfmoIAI97ozCgg0OaaKe6gAZq42TIGtZGqnNWADTQa6lxiHVaFAAyanAnByYkR0l33goAAHYL8Lex8VKeuwIAwHOD"
+        "Y9G5tU0BIOuYf86dsdKev/QArEqLh9VCCgAZNbmPXGN+BUADxTgYltzbBrJLWgCW3NsacZEWBYCMJ31b+wg80reVGv7ICICFXUj8"
+        "lCQFYNbtMeger9a4lhKATrFWZPy2+RK/N3aXG9YWVwBcv5rzdu+agios3VWpIkBLUXqvSNzVuXkmeG7/vhZTPzwLI28vkQLg2nWT"
+        "nbB0RPO84uCgL4D0tT7oPDxsIwUAWcPawB1t/uSn/1QGkZpdjPMaDxvbCA9ASjs7nviN+dO7K+t0jMgugb9GDyv7CD/veVVaQrMs"
+        "gDJurQ/fndUu+qykOoRh7xYb0v6R0oAC4Go1Y2AMernMH/NP2uDHzkZezLGz6Rd2qC7ALP2qlQULhsaavp9FO85h06GasLWTsAC8"
+        "PSYeTpu5p7fxYDUyGyktUwDcQI3uGYnhXSNN3cdXx+vwyAdnwt5WwgHgsBKWjTR3zH/4TABp/yhBUIcCoKUpY6i5RZ2+6hBGZJeg"
+        "qp4LYS+hAPC0tWH6APOKOmsCOlKzi/FDVUgYmwkFwOq0BNOKOkM6R/paHw75NaEipjAATO5lRd9E85Y7mvrhWXx+rA6iSRgA+rnN"
+        "m9/3ys5y5OyvFnK4fMMA4NzYJGrR7hBKqoKGH+eWf9fgpe3nIKpuGABG359/ZeYMTNx4FrqBz2G/PlWHSRv9EFnCdAFD+iVj8qQn"
+        "kLWz3JD2jpZqGJ3jgxaCAiBc9NiYVJTFD8auE9eXrJ2tCSE1uxjldTpEl3A3gl790zSsOOJGee21Xbq1mo5Ra0pwsiIEGSQcAIwx"
+        "vJ0xH3O+vPqrV9c5xq/3o6A4AFkk5MOgqEgnnpv9Mlbnn7+q703PLcW2I7WQScI+Du6c6IZn5CwU+a/san5zTwVW51VBNgk9J3Bg"
+        "nyR8nzAa5wNNdwdbvzuPP28rg4wSflLo71PHYmv5zY1u3/dDPcav94NzKABEVdpDs7HX/8vnBCfKgxi1pgR1QUm9LwsARITk+zLw"
+        "Q4Pb+edqL4z1S8/rkFnSlIY5o2Jg6z8dQZ0jEOQYnePD92VByC6pikMTOvaCP/5uTNlShn+droeShOsDJPZ/EGMefFp5XlYAAGDc"
+        "0MF4aerDyvuQeJGoFx6fhPvuuVMBIPPJv7dwNry3dFcAyKoIux1bli1C+7bxCgBZldA6FrnLs3CT06EAkFW3dP411i2e1yxl5AqA"
+        "FqrhA/ph8TNTFAAya8bEdEwYcY8CQGatnDcTA5M8CgBZZbNasXlpBjq1cykAZFXrVtHIXZ6F6MhIBYCs6taxPTb9ZQEYYwoAWTWk"
+        "XzLemvOMAiAc5C8zp37vsTGpeOqBsQoAo2V0cehTi5ebdqyvzZyGYbd5FQAtWfnfHkHmqhzT2l+3eB56duqoADBKRt92JSJkvfM+"
+        "Dhw5ZsrxRkU6kbs8C7HRUQqAlqpQSMfEF15GQDNnGZcOrgRsXpoBq0Wcl00xzuETCYLvTpzG3L+uNq39Qcm3YuW8mYJYi/wMxEtE"
+        "69feXLcZewqLTGt/YupQzP7DeAH8z0sYcQgHAAA89GIWKmvMW8M3Y9qjGHXngDD3Px1nHCQkAKd8Z/Ds0hWmJrHvZ85FUrcuYWsj"
+        "TryEEYkZAQAg55PP8PGXu01r3+mIwEevZ8Id1yZMIwBKWEjHXgisKYuW4sy5ctPabxcfh49ez4QjIvzeRRjiVMBCtRWfc86FLZMp"
+        "r6rGo/OXmLqP5O434/3MueEV/jkPhALV2xmOHq0k4AuRo8BnX+ch++Ntpu7jd4MHYn4YFZsQsAOHD1cxAODAVgiuGa++hZMl5q75"
+        "NzeMik048Q+BH98ZpHHaaicsa84DeHXNBjjtxvWbFdVND/nO19XjwecXYeSg/qaeV9cOiWEBgEZ864+R4ILsSd5vQegBJfHFcThQ"
+        "mNcTaPAsIMQxR1lGDungMxrkAv+XLcn7FRHuUCYS+OLn/EutMH/I//6+6GkgZyEVBcQH4PmGf18EQLCgYBc4tigzCdv3bwke2Len"
+        "UQAAIKDXP8059ytrieZ7fiYAbfrPP//lhJCDB09xIJ0DmjKbKM6HxklPQ2Hh6Z9vu+TUFt1XfNLialdFRCOU+YTI+6cH9xdsvtSW"
+        "Ruc26b7ivcyV2J0IvZUBwznpQ7ZWmP9iY9ubnBOolfmmcI58ZcawDf37tMrSJ5v6n6YnhZ4+XauV+e5QI4OwdH+uVlE6CMebfn/9"
+        "5ae3VlYGQ77i9RZ3ogNQN4nCYJzPOdECbX/+NJSXX3Yp1KuanG/v7Z3IGVYSEKlM3SJDfq0ewv2hg3mfXOl3rmqCe8hffECPS8xh"
+        "DK1ASCJVXNpSHB8Ex7taEPfzQ3nfXM13r708x9O3q82GBeCYQEQKhBsT7nWA1mlBPh9F+UevpY3rrs+ye1I8sLKFIKQrlzTrZb8J"
+        "QX1+oGjfdRVAGFeg18UbY4vWRxOndA4aTgSH8pKhV3s9Ads4+AdaNduCY3kVRrRrzsJ4Hk+UzRaRBrA+AHeBwwWQC+AuImqr3NmU"
+        "o+EDuA9EF35y8hH0bwLB+lwUFRn+Buv/AvxcZqqIhsvlAAAAAElFTkSuQmCC")
 
 st.set_page_config(page_title="The Backroom", layout="wide",
                    page_icon=Image.open(io.BytesIO(base64.b64decode(ICON))))
@@ -130,7 +135,7 @@ elif "theme" in st.query_params:
     del st.query_params["theme"]
 # Streamlit's own boxes, coloured here so they match in both modes whatever the visitor's device is set to.
 page, card, ink, soft, line, edge = (("#0c2224", "#143033", "#f6f1e6", "#b9c4bf", "#2f4d4f", "#4d6b6c") if dark else
-                                     ("#faf6ee", "#ffffff", "#10302f", "#5c6460", "#e4dccd", "#cfc5b2"))
+                                     ("#e2eeeb", "#ffffff", "#0b2a2c", "#48605f", "#c9dcd8", "#8aa5a1"))
 INPUTS = ".stApp :is([data-testid=stTextInputRootElement],[data-testid=stTextAreaRootElement])"
 BOXES = f""".stApp{{background:{page};color:{ink};color-scheme:{"dark" if dark else "light"}}}
 .stApp :is(p,label,input,textarea,button){{font-family:Figtree,"Source Sans",sans-serif}}
@@ -138,12 +143,12 @@ BOXES = f""".stApp{{background:{page};color:{ink};color-scheme:{"dark" if dark e
 .stApp [data-testid=stTooltipIcon] svg{{stroke:{soft}}}
 .stApp [data-testid=stExpander] *{{border-color:{line}}}.stApp [data-testid=stExpander] :is(details,summary){{border-color:{line}!important;background:{card}}}
 {INPUTS},{INPUTS} *{{background-color:{page if dark else card}}}{INPUTS}{{border-color:{edge};overflow:hidden}}
-{INPUTS}:focus-within{{border-color:{"#ffb054" if dark else "#0a5c63"}}}
+{INPUTS}:focus-within{{border-color:{"#7cd3cf" if dark else "#0a5c63"}}}
 .stApp :is(input,textarea){{caret-color:{ink};-webkit-text-fill-color:{ink}}}.stApp :is(input,textarea)::placeholder{{color:{soft};-webkit-text-fill-color:{soft}}}
 .stApp [data-testid=stCaptionContainer],.stApp [data-testid=stCaptionContainer] *{{color:{soft};opacity:1}}
-.stApp [data-testid=stAlertContainer]{{background:{card};border:1px solid {edge};border-left:5px solid #ffb054}}"""
+.stApp [data-testid=stAlertContainer]{{background:{card};border:1px solid {edge};border-left:5px solid {"#ffb59c" if dark else "#a5341b"}}}"""
 st.html(f"""<style>
-@import url("https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&family=Patua+One&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;700&display=swap");
 .block-container{{padding-top:0;padding-bottom:2rem;max-width:1240px}}
 .stApp{{overflow-x:clip}}
 {BOXES}
@@ -152,18 +157,17 @@ st.html(f"""<style>
 [data-testid=stHeader]{{background:url("{GRAIN}"),#0a4a50}}[data-testid=stHeader] *{{color:#fff8ec}}
 [data-testid=stExpander] details{{border-radius:14px;overflow:hidden}}
 [data-testid=stFormSubmitButton] button{{background:{"#ffb054" if dark else "#0a4a50"};border:0;border-radius:99px;padding:.65rem 1.4rem}}
-.stApp [data-testid=stFormSubmitButton] button[kind] *{{color:{"#10302f" if dark else "#fff"};font-weight:700}}
-.brand{{position:relative;isolation:isolate;margin-top:3.75rem;padding:2px 0 24px}}
-.brand::before{{content:"";position:absolute;z-index:-1;inset:-1px calc(50% - 50vw) 0;border-bottom:5px solid #ffb054;
+.stApp [data-testid=stFormSubmitButton] button[kind] *{{color:{"#0b2a2c" if dark else "#fff"};font-weight:700}}
+.brand{{position:relative;isolation:isolate;margin-top:3.75rem;padding:0 0 22px}}
+.brand::before{{content:"";position:absolute;z-index:-1;inset:-1px calc(50% - 50vw) 0;
 background:url("{GRAIN}"),radial-gradient(50% 60% at 24% 66%,#ffffff14,#0000),radial-gradient(45% 60% at 78% 66%,#ffffff14,#0000),#0a4a50}}
-.brand>div{{display:flex;align-items:center;gap:15px;min-height:104px;background:url("{PLAY}") right center/auto 116px no-repeat;color:#fff}}
-.brand img{{width:64px;height:64px;border-radius:15px;box-shadow:0 0 0 1px #ffffff3d}}
-.brand b{{display:block;font:400 40px/1.05 "Patua One",Georgia,serif;color:#fff8ec}}
-.brand span{{display:block;font:400 16px/1.3 Figtree,sans-serif;margin-top:3px}}
-@media(max-width:760px){{.brand{{padding:6px 0 16px}}.brand>div{{align-items:flex-start;min-height:176px;background-position:center bottom;background-size:min(100%,360px) auto}}
-.brand img{{width:52px;height:52px;border-radius:12px}}.brand b{{font-size:31px}}.brand span{{font-size:14px}}}}
-</style><div class="brand"><div><img alt="" src="data:image/svg+xml;base64,{base64.b64encode(LOGO.encode()).decode()}">
-<div><b role="heading" aria-level="1">The Backroom</b><span>Your Fantasy Premier League support staff</span></div></div></div>""")
+.brand>div{{min-height:140px;background:url("{PLAY}") right center/auto 140px no-repeat}}
+.brand img{{display:block;width:122px;height:auto}}
+.brand span{{display:block;font:600 16px/1.3 Figtree,sans-serif;margin-top:12px;color:#fff8ec}}
+@media(max-width:760px){{.brand{{padding:0 0 14px}}.brand>div{{min-height:0;background:url("{PLAY_PHONE}") right top/auto 90px no-repeat}}
+.brand img{{width:104px}}.brand span{{font-size:15px;margin-top:12px}}}}
+</style><div class="brand"><div><div role="heading" aria-level="1"><img alt="The Backroom" src="data:image/svg+xml;base64,{base64.b64encode(LOGO.encode()).decode()}"></div>
+<span>We play the pass. You finish it.</span></div></div>""")
 
 if "team_text" not in st.session_state:          # a bookmarked link carries the team ID
     st.session_state.team_text = st.query_params.get("team", "")
