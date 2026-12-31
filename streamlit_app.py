@@ -166,7 +166,11 @@ background:url("{GRAIN}"),radial-gradient(50% 60% at 24% 66%,#ffffff14,#0000),ra
 .brand span{{display:block;font:600 16px/1.3 Figtree,sans-serif;margin-top:12px;color:#fff8ec}}
 @media(max-width:760px){{.brand{{padding:0 0 14px}}.brand>div{{min-height:0;background:url("{PLAY_PHONE}") right top/auto 90px no-repeat}}
 .brand img{{width:104px}}.brand span{{font-size:15px;margin-top:12px}}}}
-</style><div class="brand"><div><div role="heading" aria-level="1"><img alt="The Backroom" src="data:image/svg+xml;base64,{base64.b64encode(LOGO.encode()).decode()}"></div>
+.mini{{position:fixed;top:9px;left:max(1rem,calc(50vw - 540px));height:42px;width:auto;z-index:999992;opacity:0;visibility:hidden;pointer-events:none}}
+@supports (animation-timeline:scroll()){{[data-testid=stMain]{{scroll-timeline:--page block}}
+.mini{{animation:mini-in linear both;animation-timeline:--page;animation-range:70px 105px}}.st-key-dark{{animation:mini-out linear both;animation-timeline:--page;animation-range:40px 70px}}}}
+@keyframes mini-in{{from{{opacity:0;visibility:hidden}}to{{opacity:1;visibility:visible}}}}@keyframes mini-out{{from{{opacity:1;visibility:visible}}to{{opacity:0;visibility:hidden}}}}
+</style><img class="mini" alt="" src="data:image/svg+xml;base64,{base64.b64encode(LOGO.encode()).decode()}"><div class="brand"><div><div role="heading" aria-level="1"><img alt="The Backroom" src="data:image/svg+xml;base64,{base64.b64encode(LOGO.encode()).decode()}"></div>
 <span>We play the pass. You finish it.</span></div></div>""")
 
 if "team_text" not in st.session_state:          # a bookmarked link carries the team ID
