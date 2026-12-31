@@ -1860,6 +1860,19 @@ def check_sources(data, fixtures, live, last, eye, odds, gw):
     return out
 
 
+def check_team(sq, players, live_gw):
+    """Check the visitor's own squad. Returns [name, status, text]."""
+    count = {k: sum(players[i]["element_type"] == k for i in sq["ids"]) for k in POS}
+    fine = list(count.values()) == [2, 5, 5, 3] and sq["bank"] >= 0
+    ft = sq["ft"]
+    text = (f"{len(sq['ids'])} players, £{sq['bank'] / 10:.1f}m in the bank and {ft} free transfer{'' if ft == 1 else 's'}. "
+            + ("This is your squad from before your Free Hit, which comes back next. "
+               if sq["used"].get(live_gw) == "freehit" else "")
+            + "FPL hides transfers made since the last deadline, so add those in the box at the top.")
+    return ["Your team (FPL)", "ok" if fine else "bad", text if fine else
+            "Your squad does not add up to a legal team. Check the transfers you typed in the box at the top."]
+
+
 def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None):
     today = datetime.now(timezone.utc)
     teams = {t["id"]: t["short_name"] for t in data["teams"]}
@@ -1873,6 +1886,13 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
     if odds is None:
         odds = load_odds(data["teams"], fixtures, weeks[0])
     health = check_sources(data, fixtures, live, last, eye, odds, weeks[0])
+    late = deadlines[0] <= today
+    health.append(["Next deadline (FPL)", "wait" if late else "ok",
+                   f"Gameweek {weeks[0]} has just started and FPL has not moved on yet. Try again in an hour." if late else
+                   f"Gameweek {weeks[0]}, {{{{{upcoming[0]['deadline_time']}}}}}."])
+    age = (today - datetime.strptime(EXPECTED_CHECKED, "%d %B %Y").replace(tzinfo=timezone.utc)).days
+    health.append(["Blank and double gameweek forecast", "ok" if age <= 45 else "wait",
+                   f"Last checked by hand on {EXPECTED_CHECKED}." + (" It may be out of date." if age > 45 else "")])
     if any(name.startswith("Eye test") and state == "bad" for name, state, _ in health):
         eye = {}                         # never use numbers that disagree with FPL
     odds = {k: v for k, v in odds.items() if all(0.2 < x < 6 for x in v)}
@@ -1919,6 +1939,7 @@ def build(data, fixtures, live, tid, last, eye, odds=None, test=None, typed=None
     mine, squad = set(), None
     if tid:
         sq = load_squad(tid, data, moves)
+        health.insert(0, check_team(sq, P, next((e["id"] for e in data["events"] if e["is_current"]), 0)))
         mine = set(sq["ids"])
         print("Planning ahead (this can take up to a minute)...")
         best, singles, doubles = suggest_transfers(sq, P, weekly, pos)
@@ -2149,7 +2170,7 @@ main{padding:14px 12px 40px}.pl svg{width:38px;height:35px}.pl{padding:0 1.5px}.
 <label>Max owned (%)<input id="owned" type="number" placeholder="Any"></label>
 <label>Player or team<input id="find" placeholder="Name or e.g. LIV"></label></div>
 <div class="box"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div><button class="act" id="morebtn">Show more players</button><p id="count" class="soft" style="margin-top:14px"></p></div>
-<div id="t-games" role="tabpanel"></div></main><div id="tip" role="tooltip" hidden></div><script>
+<div id="t-games" role="tabpanel"></div><div id="check"></div></main><div id="tip" role="tooltip" hidden></div><script>
 const NOW=/*LIVE*/null,D=__DATA__,$=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fx=g=>g.length?g.map(m=>`<span class="fx d${m[2]}">${esc(m[0])} (${m[1]})</span>`).join(""):'<span class="fx">Blank</span>';
 const local=t=>new Date(t).toLocaleString([],Math.abs(new Date(t)-Date.now())<5184e5?{weekday:"long",hour:"numeric",minute:"2-digit"}:{day:"numeric",month:"short"}),say=s=>esc(s).replace(/\{\{(.+?)\}\}/g,(_,t)=>local(t)+" your time");
@@ -2200,7 +2221,7 @@ tipBox.style.left=Math.max(8,Math.min(q.left+scrollX,w-tipBox.offsetWidth-8))+"p
 /* notices */
 const note=t=>$("notes").insertAdjacentHTML("beforeend",`<p class="news">${t}</p>`);
 if(D.playing)note(`Gameweek ${D.playing} is still being played. Its results are not included yet, so this advice may change. Check again once it finishes.${NOW?" Follow it on the Live tab.":""}`);
-if(D.health.some(x=>x[1]==="bad"))note(`A data source has a problem: ${D.health.filter(x=>x[1]==="bad").map(x=>esc(x[0])).join("; ")}. See Data check on the Matches tab.`);
+if(D.health.some(x=>x[1]==="bad"))note(`A data source has a problem: ${D.health.filter(x=>x[1]==="bad").map(x=>esc(x[0])).join("; ")}. See Data check at the bottom of the page.`);
 if(D.problems.length)note(`Could not use these lines from your notes: ${D.problems.map(esc).join("; ")}`);
 /* summary */
 const end=new Date(D.deadline),when=end.toLocaleString([],{weekday:"short",day:"numeric",month:"short",hour:"numeric",minute:"2-digit"});
@@ -2288,8 +2309,9 @@ const sp=(a,n)=>{const w=a.filter(x=>Math.abs(x[1])>=6).map(x=>`${x[1]>0?"soft":
 $("t-games").innerHTML=`<h2>Gameweek ${W[0]} matches</h2><p class="soft">The big numbers are <span class="t">Expected goals</span>. ${D.odds?`Uses bookmaker odds for ${D.odds} of ${D.matches.length} matches.`:"Bookmaker odds are not out yet, so this uses the model alone. They usually appear on Friday afternoon UK time for weekend games and Tuesday for midweek ones."}</p>
 <div class="games">${D.matches.map(m=>`<div class="game"><div class="s"><b>${m.home}</b><span class="big">${m.hg.toFixed(1)} – ${m.ag.toFixed(1)}</span><b>${m.away}</b></div><small>Clean sheet: ${m.home} ${m.hcs}%, ${m.away} ${m.acs}%</small>${[sp(m.hs,m.home),sp(m.as_,m.away)].filter(Boolean).map(x=>`<small>${x}</small>`).join("")}</div>`).join("")}</div>
 <h2>Team strengths and weaknesses</h2><p class="soft">Compared with an average team, adjusted for who they have played.</p><div class="box"><table><thead><tr><th class="l">Team</th><th>Chances created</th><th>Chances conceded</th><th class="l">Weak and strong spots</th></tr></thead><tbody>${D.table.map(t=>`<tr><td class="l"><b>${t.team}</b></td><td>${sg(t.att)} (${t.ra})</td><td>${sg(t.dfn)} (${t.rd})</td><td class="l">${sp(t.soft,"").replace(/^./,c=>c.toUpperCase())||"–"}</td></tr>`).join("")}</tbody></table></div>
-<h2 class="gap">How it would have done</h2>${T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="box" style="max-width:760px"><table><thead><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr></thead><tbody>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</tbody></table></div><p class="soft" style="margin-top:9px">Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>"}
-<h2 class="gap">Data check</h2><p class="soft">Every source is checked each time the data refreshes. Nothing needs uploading.</p><div class="box" style="max-width:760px"><table><tbody>${D.health.map(x=>`<tr><td class="l"><b>${esc(x[0])}</b><small>${say(x[2])}</small></td><td class="${x[1]==="bad"?"news":x[1]==="ok"?"tag":"soft"}">${{ok:"Good",wait:"Waiting",bad:"Problem"}[x[1]]}</td></tr>`).join("")}</tbody></table></div>`;
+<h2 class="gap">How it would have done</h2>${T?`<p>For each of ${T.weeks} past gameweeks it predicted the scores using only earlier weeks. Higher is better in every column.</p><div class="box" style="max-width:760px"><table><thead><tr><th class="l">Method</th><th>Top pick's points</th><th>Average of its top 20</th><th>Ranking accuracy (max 1)</th></tr></thead><tbody>${T.rows.map(r=>`<tr><td class="l">${r.name}</td><td>${r.captain.toFixed(1)}</td><td>${r.top.toFixed(2)}</td><td>${r.match.toFixed(3)}</td></tr>`).join("")}</tbody></table></div><p class="soft" style="margin-top:9px">Past injury news is not available, so every method is tested without it.</p>`:"<p>Not enough gameweeks yet to test it.</p>"}`;
+const H=D.health,faults=H.filter(x=>x[1]==="bad").length,later=H.filter(x=>x[1]==="wait").length;
+$("check").innerHTML=`<details class="gap"${faults?" open":""}><summary>Data check: ${faults?`${faults} problem${faults>1?"s":""}`:later?`no problems, ${later} still waiting`:"all good"}</summary><p class="soft">Every source is checked each time the data refreshes. Nothing needs uploading.</p><div class="box" style="max-width:760px"><table><tbody>${H.map(x=>`<tr><td class="l"><b>${esc(x[0])}</b><small>${say(x[2])}</small></td><td class="${x[1]==="bad"?"news":x[1]==="ok"?"tag":"soft"}">${{ok:"Good",wait:"Waiting",bad:"Problem"}[x[1]]}</td></tr>`).join("")}</tbody></table></div></details>`;
 /* tabs */
 const tabs=[["team","My team"],["live",NOW&&NOW.final?"Last week":"Live"],["plan","Plan and chips"],["report","Report card"],["players","Players"],["games","Matches"]].filter(t=>t[0]==="live"?NOW:S||t[0]==="players"||t[0]==="games"),bar=document.querySelector(".tabs");
 bar.innerHTML=tabs.map(([k,t])=>`<button role="tab" id="b-${k}" aria-controls="t-${k}">${t}</button>`).join("");
